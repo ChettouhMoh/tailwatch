@@ -57,7 +57,22 @@ type cookieJar struct {
 	base    string
 }
 
-func (j *cookieJar) SetCookies(u *url.URL, cs []*http.Cookie) { j.cookies = append(j.cookies, cs...) }
+func (j *cookieJar) SetCookies(u *url.URL, cs []*http.Cookie) {
+	for _, newCookie := range cs {
+		// Replace existing cookie with same name
+		found := false
+		for i, existing := range j.cookies {
+			if existing.Name == newCookie.Name && existing.Domain == newCookie.Domain && existing.Path == newCookie.Path {
+				j.cookies[i] = newCookie
+				found = true
+				break
+			}
+		}
+		if !found {
+			j.cookies = append(j.cookies, newCookie)
+		}
+	}
+}
 func (j *cookieJar) Cookies(u *url.URL) []*http.Cookie {
 	var out []*http.Cookie
 	for _, c := range j.cookies {
@@ -149,6 +164,8 @@ func TestDashboardChangePasswordAndSecretMasking(t *testing.T) {
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", r.StatusCode)
 	}
+	// Password change revokes session - need to re-login
+	client.PostForm(srv.URL+"/login", url.Values{"username": {"admin"}, "password": {"a-new-password-123"}})
 	// Save a telegram integration with a secret token.
 	r = doJSON("/api/notifications", `{"provider":"telegram","credential":"123456:SECRET-TOKEN","telegram":{"chat_id":"42"}}`)
 	r.Body.Close()

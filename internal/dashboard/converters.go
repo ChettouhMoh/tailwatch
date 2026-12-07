@@ -83,13 +83,13 @@ func decryptCredential(master []byte, sealed string) (string, error) {
 	return crypto.Decrypt(master, sealed)
 }
 
-// notificationConfig is the stored integration (credential sealed).
+// notificationConfig is the stored integration (credential and webhook URL sealed).
 type notificationConfig struct {
-	Provider   string            `json:"provider"`
-	WebhookURL string            `json:"webhook_url,omitempty"`
-	Telegram   map[string]string `json:"telegram,omitempty"`
-	WhatsApp   map[string]string `json:"whatsapp,omitempty"`
-	Credential string            `json:"credential,omitempty"`
+	Provider     string            `json:"provider"`
+	WebhookURL   string            `json:"webhook_url,omitempty"`   // encrypted
+	Telegram     map[string]string `json:"telegram,omitempty"`
+	WhatsApp     map[string]string `json:"whatsapp,omitempty"`
+	Credential   string            `json:"credential,omitempty"`    // encrypted
 }
 
 type whatsAppInput struct {
@@ -100,7 +100,7 @@ type whatsAppInput struct {
 	APIVersion    string `json:"api_version"`
 }
 
-// buildNotificationConfig validates provider settings and seals the credential.
+// buildNotificationConfig validates provider settings and seals the credential and webhook URL.
 func (s *Server) buildNotificationConfig(provider, webhookURL, credential, chatID string, wa whatsAppInput) (string, error) {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
@@ -113,7 +113,11 @@ func (s *Server) buildNotificationConfig(provider, webhookURL, credential, chatI
 		if err := validateWebhookURL(webhookURL); err != nil {
 			return "", err
 		}
-		cfg.WebhookURL = webhookURL
+		sealed, err := encryptCredential(s.master, webhookURL)
+		if err != nil {
+			return "", err
+		}
+		cfg.WebhookURL = sealed
 	case "telegram":
 		if chatID == "" {
 			return "", errors.New("telegram requires a chat_id")

@@ -1,11 +1,17 @@
 package dashboard
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"tailwatch/internal/config"
 	"tailwatch/internal/crypto"
+	"tailwatch/internal/notifier"
 	"tailwatch/internal/store"
 )
 
@@ -206,14 +212,28 @@ func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiNotifications(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		raw, ok, _ := store.GetSetting(r.Context(), s.db, "notification_config")
-		resp := map[string]any{"configured": ok}
+		resp := map[string]any{"configured": false}
 		if ok {
-			resp["config"] = jsonRaw(raw)
+			var stored notificationConfig
+			if json.Unmarshal([]byte(raw), &stored) == nil {
+				resp["configured"] = true
+				resp["provider"] = stored.Provider
+				// Return safe metadata only - no secrets or ciphertext
+				if stored.Provider == "webhook" {
+					resp["webhook_configured"] = stored.WebhookURL != ""
+				}
+				if stored.Provider == "telegram" {
+					resp["telegram_chat_id"] = stored.Telegram["chat_id"]
+				}
+				if stored.Provider == "whatsapp" {
+					resp["whatsapp_phone_number_id"] = stored.WhatsApp["phone_number_id"]
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	// Save: validate, encrypt credential, persist.
+	// Save: validate, encrypt credential and webhook URL, persist.
 	var in struct {
 		Provider   string `json:"provider"`
 		WebhookURL string `json:"webhook_url"`
@@ -240,6 +260,11 @@ func (s *Server) apiNotifications(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := store.PutSetting(r.Context(), s.db, "notification_config", sealed); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not save")
+		return
+	}
+	// Update the sender manager to use the new configuration
+	if err := s.reloadSender(); err != nil {
+		writeError(w, http.StatusInternalServerError, "saved but failed to reload sender: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
@@ -290,5 +315,82 @@ func (s *Server) apiChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not update password")
 		return
 	}
+	// Revoke current session
+	if c, err := r.Cookie("tw_session"); err == nil {
+		store.DeleteSession(r.Context(), s.db, c.Value)
+	}
+	// Clear session cookie
+	http.SetCookie(w, &http.Cookie{Name: "tw_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.secure})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+// reloadSender rebuilds and replaces the notification sender with the current configuration.
+func (s *Server) reloadSender() error {
+	raw, ok, _ := store.GetSetting(context.Background(), s.db, "notification_config")
+	if !ok {
+		s.send = nil
+		return nil
+	}
+	var stored notificationConfig
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return err
+	}
+	var sender notifier.Sender
+	switch stored.Provider {
+	case "stdout":
+		sender = nil
+	case "webhook":
+		if stored.WebhookURL == "" {
+			return errors.New("webhook URL not configured")
+		}
+		webhookURL, err := decryptCredential(s.master, stored.WebhookURL)
+		if err != nil {
+			return fmt.Errorf("decrypt webhook URL: %w", err)
+		}
+		sender, err = notifier.Remote(config.NotificationConfig{Provider: "webhook", WebhookURL: webhookURL})
+		if err != nil {
+			return err
+		}
+	case "telegram":
+		if stored.Credential == "" {
+			return errors.New("telegram credential not configured")
+		}
+		token, err := decryptCredential(s.master, stored.Credential)
+		if err != nil {
+			return fmt.Errorf("decrypt telegram token: %w", err)
+		}
+		chatID := stored.Telegram["chat_id"]
+		sender, err = notifier.Remote(config.NotificationConfig{
+			Provider: "telegram",
+			Telegram: struct{ ChatID string `json:"chat_id"` }{ChatID: chatID},
+		}.WithCredential(token))
+		if err != nil {
+			return err
+		}
+	case "whatsapp":
+		if stored.Credential == "" {
+			return errors.New("whatsapp credential not configured")
+		}
+		token, err := decryptCredential(s.master, stored.Credential)
+		if err != nil {
+			return fmt.Errorf("decrypt whatsapp token: %w", err)
+		}
+		sender, err = notifier.Remote(config.NotificationConfig{
+			Provider: "whatsapp",
+			WhatsApp: config.WhatsAppConfig{
+				PhoneNumberID: stored.WhatsApp["phone_number_id"],
+				Recipient:     stored.WhatsApp["recipient"],
+				Template:      stored.WhatsApp["template"],
+				Language:      stored.WhatsApp["language"],
+				APIVersion:    stored.WhatsApp["api_version"],
+			},
+		}.WithCredential(token))
+		if err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown provider %q", stored.Provider)
+	}
+	s.send = sender
+	return nil
 }
