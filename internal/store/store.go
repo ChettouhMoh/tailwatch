@@ -22,6 +22,7 @@ type migration struct {
 var migrations = []migration{
 	{version: 1, stmt: schemaV1},
 	{version: 2, stmt: schemaV2},
+	{version: 3, stmt: schemaV3},
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies any
@@ -143,6 +144,14 @@ CREATE TABLE IF NOT EXISTS health (
 	data        TEXT NOT NULL,
 	updated_at  INTEGER NOT NULL
 );
+`
+
+const schemaV3 = `
+-- Add claim fields to outbox for reliable delivery worker claims
+ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN claimed_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN claim_until INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_outbox_claim ON outbox(delivered, next_attempt_at, claim_until);
 `
 
 // ErrNoAdmin indicates the dashboard administrator has not been created yet.

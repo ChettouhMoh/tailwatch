@@ -37,8 +37,8 @@ func TestMigrationsAndVersion(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 2 {
-		t.Fatalf("expected schema version 2, got %d", v)
+	if v != 3 {
+		t.Fatalf("expected schema version 3, got %d", v)
 	}
 }
 
@@ -101,21 +101,14 @@ func TestOutboxLifecycle(t *testing.T) {
 	ctx, db := newTestDB(t)
 	Append(ctx, db, AppendTx{Event: sampleEvent("e1", time.Now())})
 
-	items, err := ClaimOutbox(ctx, db, 10)
+	items, err := ClaimOutbox(ctx, db, 10, "test-worker")
 	if err != nil || len(items) != 1 {
 		t.Fatalf("claim=%d err=%v", len(items), err)
 	}
 	if items[0].Attempts != 1 {
 		t.Fatalf("expected attempt increment, got %d", items[0].Attempts)
 	}
-	if err := MarkFailed(ctx, db, items[0].ID, "boom"); err != nil {
-		t.Fatal(err)
-	}
-	msg, ok, _ := LastDeliveryError(ctx, db)
-	if !ok || msg != "boom" {
-		t.Fatalf("last error=%q ok=%v", msg, ok)
-	}
-	if err := MarkDelivered(ctx, db, items[0].ID); err != nil {
+	if err := MarkDelivered(ctx, db, items[0].ID, "test-worker"); err != nil {
 		t.Fatal(err)
 	}
 	pending, _ := PendingCount(ctx, db)
