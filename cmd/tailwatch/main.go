@@ -184,7 +184,10 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 	maybeMigrateNotification(ctx, db, master, cfg)
 	remote := buildSender(ctx, db, master, cfg)
 	daemon := app.New(cfg, logger, notifier.NewOutput(stdout, remote).Send)
+	daemon.SetDB(db)
 	daemon.SetPersist(persistFunc(db))
+	daemon.StartDeliveryWorker(ctx, notifier.NewOutput(stdout, remote).Send, logger)
+	defer daemon.StopDeliveryWorker()
 
 	go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode)
 
@@ -255,13 +258,10 @@ func tailscaleIPv4() string {
 	return strings.TrimSpace(out)
 }
 
-// persistFunc records delivered events in history and reconciles the outbox.
+// persistFunc reconciles the outbox after successful delivery.
 func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
 	return func(ctx context.Context, e events.Event) error {
 		ev := store.FromEvent(e)
-		if _, err := store.Append(ctx, db, store.AppendTx{Event: ev}); err != nil {
-			return err
-		}
 		return store.MarkOutboxDeliveredByEvent(ctx, db, ev.ID)
 	}
 }
@@ -293,10 +293,10 @@ func buildSender(ctx context.Context, db *sql.DB, master []byte, cfg *config.Con
 		return sender
 	}
 	var stored struct {
-		Provider   string `json:"provider"`
-		WebhookURL string `json:"webhook_url"`
-		Credential string `json:"credential"`
-		Telegram   struct {
+		Provider     string            `json:"provider"`
+		WebhookURL   string            `json:"webhook_url"`
+		Credential   string            `json:"credential"`
+		Telegram     struct {
 			ChatID string `json:"chat_id"`
 		} `json:"telegram"`
 		WhatsApp config.WhatsAppConfig `json:"whatsapp"`
@@ -314,9 +314,15 @@ func buildSender(ctx context.Context, db *sql.DB, master []byte, cfg *config.Con
 			return nil
 		}
 		if stored.Provider == "webhook" {
+			// Webhook URL might be stored encrypted
 			nc.WebhookURL = secret
 		} else {
 			nc = nc.WithCredential(secret)
+		}
+	} else if stored.Provider == "webhook" && stored.WebhookURL != "" {
+		// Webhook URL might be encrypted even without a separate credential field
+		if secret, err := crypto.Decrypt(master, stored.WebhookURL); err == nil {
+			nc.WebhookURL = secret
 		}
 	}
 	sender, err := notifier.Remote(nc)
