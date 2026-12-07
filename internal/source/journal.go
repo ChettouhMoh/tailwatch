@@ -19,13 +19,14 @@ import (
 
 // journalctl encodes timestamps as decimal strings of microseconds since the Unix epoch.
 type Record struct {
-	Cursor  string          `json:"__CURSOR"`
-	Micros  string          `json:"__REALTIME_TIMESTAMP"`
-	Host    string          `json:"_HOSTNAME"`
-	Unit    string          `json:"_SYSTEMD_UNIT"`
-	Command string          `json:"_COMM"`
-	UID     string          `json:"_UID"`
-	Message json.RawMessage `json:"MESSAGE"`
+	Cursor    string          `json:"__CURSOR"`
+	Micros    string          `json:"__REALTIME_TIMESTAMP"`
+	Host      string          `json:"_HOSTNAME"`
+	Unit      string          `json:"_SYSTEMD_UNIT"`
+	Command   string          `json:"_COMM"`
+	UID       string          `json:"_UID"`
+	Transport string          `json:"_TRANSPORT"`
+	Message   json.RawMessage `json:"MESSAGE"`
 }
 
 var (
@@ -61,6 +62,14 @@ func (r Record) Session() (*events.Session, error) {
 		session, err = tailscaleSession(msg)
 	case r.UID == "0" && (r.Command == "sshd" || r.Command == "sshd-session" || r.Command == "sshd-auth"):
 		session, err = r.openSSHSession(msg)
+	}
+	if session == nil && err == nil {
+		// Kernel audit records (AUDIT_USER_LOGIN) may arrive via auditd or the
+		// kernel transport. Recognize only successful Tailscale SSH logins.
+		if a, ok := parseAuditRecord(msg); ok {
+			s := auditSession(a, r.Cursor)
+			session = &s
+		}
 	}
 	if err != nil || session == nil {
 		return nil, err
@@ -138,18 +147,80 @@ func Read(ctx context.Context, reader io.Reader, handle func(Record) error) erro
 	return ctx.Err()
 }
 
+// Mode selects which SSH implementation the collector observes.
+type Mode string
+
+const (
+	// ModeOpenSSH observes successful OpenSSH authentication (Modes A and B).
+	ModeOpenSSH Mode = "openssh"
+	// ModeTailscale observes successful Tailscale SSH authentication (Mode C).
+	ModeTailscale Mode = "tailscale"
+)
+
+// TailscaleSubSource identifies how Tailscale SSH events are collected.
+type TailscaleSubSource string
+
+const (
+	// SubAudit prefers kernel AUDIT_USER_LOGIN records (journald or auditd file).
+	SubAudit TailscaleSubSource = "audit"
+	// SubLegacy uses the version-sensitive tailscaled diagnostic messages.
+	SubLegacy TailscaleSubSource = "legacy"
+)
+
+// journalFilters returns the journalctl match arguments for the given mode and
+// Tailscale sub-source. Filters are OR-combined by journalctl.
+func journalFilters(mode Mode, sub TailscaleSubSource) []string {
+	switch mode {
+	case ModeTailscale:
+		if sub == SubLegacy {
+			return []string{"_SYSTEMD_UNIT=tailscaled.service", "_COMM=tailscaled"}
+		}
+		// Preferred: audit records forwarded to journald by auditd.
+		return []string{"_TRANSPORT=audit"}
+	default:
+		return []string{"_UID=0", "_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"}
+	}
+}
+
+// legacyFilters is the original combined filter (Tailscale diagnostics + OpenSSH)
+// retained for the default Follow entry point and backward compatibility.
+func legacyFilters() []string {
+	return []string{"_SYSTEMD_UNIT=tailscaled.service", "_COMM=tailscaled", "+",
+		"_UID=0", "_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"}
+}
+
+func followArgs(mode Mode, sub TailscaleSubSource, since int64, cursor string) []string {
+	start := "--since=@" + strconv.FormatInt(since, 10)
+	if cursor != "" {
+		start = "--after-cursor=" + cursor
+	}
+	args := []string{"--follow", "--no-tail", "--no-pager", "--output=json",
+		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_COMM,_UID,_TRANSPORT", start}
+	return append(args, journalFilters(mode, sub)...)
+}
+
 func Follow(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(Record) error) error {
-	// --no-tail overrides --follow's implicit last-ten-records limit during catch-up.
 	start := "--since=@" + strconv.FormatInt(since, 10)
 	if cursor != "" {
 		start = "--after-cursor=" + cursor
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(child, "journalctl", "--follow", "--no-tail", "--no-pager", "--output=json",
-		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_COMM,_UID", start,
-		"_SYSTEMD_UNIT=tailscaled.service", "_COMM=tailscaled", "+",
-		"_UID=0", "_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth")
+	args := []string{"--follow", "--no-tail", "--no-pager", "--output=json",
+		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_COMM,_UID,_TRANSPORT", start}
+	args = append(args, legacyFilters()...)
+	return runJournal(child, cancel, args, stderr, handle)
+}
+
+// FollowMode tails the journal for the selected mode.
+func FollowMode(ctx context.Context, mode Mode, sub TailscaleSubSource, since int64, cursor string, stderr io.Writer, handle func(Record) error) error {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	return runJournal(child, cancel, followArgs(mode, sub, since, cursor), stderr, handle)
+}
+
+func runJournal(child context.Context, cancel context.CancelFunc, args []string, stderr io.Writer, handle func(Record) error) error {
+	cmd := exec.CommandContext(child, "journalctl", args...)
 	cmd.Stderr = stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -158,13 +229,13 @@ func Follow(ctx context.Context, since int64, cursor string, stderr io.Writer, h
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start journalctl: %w", err)
 	}
-	readErr := Read(ctx, out, handle)
+	readErr := Read(child, out, handle)
 	if readErr != nil {
 		cancel()
 	}
 	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if child.Err() != nil {
+		return child.Err()
 	}
 	if readErr != nil {
 		return readErr
