@@ -37,6 +37,13 @@ func (n NotificationConfig) Credential(envName string) string {
 	return os.Getenv(envName)
 }
 
+// WithCredential returns a copy that uses an explicit secret instead of the
+// environment. Used by the dashboard to inject a decrypted integration secret.
+func (n NotificationConfig) WithCredential(secret string) NotificationConfig {
+	n.credential = &secret
+	return n
+}
+
 type WhatsAppConfig struct {
 	PhoneNumberID string `json:"phone_number_id"`
 	Recipient     string `json:"recipient"`
@@ -51,7 +58,19 @@ var (
 )
 
 type MonitorConfig struct {
-	IdentityCacheSeconds int64 `json:"identity_cache_seconds"`
+	IdentityCacheSeconds int64  `json:"identity_cache_seconds"`
+	Mode                 string `json:"mode"`                 // openssh | tailscale
+	EventRetentionDays   int    `json:"event_retention_days"` // 0 disables pruning
+	AuditFile            string `json:"audit_file,omitempty"` // optional auditd log path
+}
+
+// DashboardConfig controls the embedded web dashboard binding. It is independent
+// of the SSH monitoring mode.
+type DashboardConfig struct {
+	Bind    string `json:"bind"` // local | tailscale | https
+	Port    int    `json:"port"` // 0 selects the default (8080)
+	TLSCert string `json:"tls_cert,omitempty"`
+	TLSKey  string `json:"tls_key,omitempty"`
 }
 
 type Config struct {
@@ -61,6 +80,7 @@ type Config struct {
 	TrustedIPs       []netip.Addr       `json:"trusted_ips"`
 	Notification     NotificationConfig `json:"notification"`
 	Monitor          MonitorConfig      `json:"monitor"`
+	Dashboard        DashboardConfig    `json:"dashboard"`
 }
 
 func Load(path string) (*Config, error) {
@@ -133,6 +153,31 @@ func (c *Config) Validate() error {
 	}
 	if c.Monitor.IdentityCacheSeconds == 0 {
 		c.Monitor.IdentityCacheSeconds = 60
+	}
+	switch c.Monitor.Mode {
+	case "", "openssh":
+		c.Monitor.Mode = "openssh"
+	case "tailscale":
+	default:
+		return fmt.Errorf("unknown monitor mode %q", c.Monitor.Mode)
+	}
+	if c.Monitor.EventRetentionDays < 0 {
+		return errors.New("event_retention_days must be zero or positive")
+	}
+	switch c.Dashboard.Bind {
+	case "", "local":
+		c.Dashboard.Bind = "local"
+	case "tailscale", "https":
+	default:
+		return fmt.Errorf("unknown dashboard bind %q", c.Dashboard.Bind)
+	}
+	if c.Dashboard.Port == 0 {
+		c.Dashboard.Port = 8080
+	}
+	if c.Dashboard.Bind == "https" {
+		if c.Dashboard.TLSCert == "" || c.Dashboard.TLSKey == "" {
+			return errors.New("https dashboard requires tls_cert and tls_key")
+		}
 	}
 	const maxSeconds = int64((1<<63 - 1) / time.Second)
 	for _, seconds := range []int64{c.Tailscale.LookupTimeoutSeconds, c.Monitor.IdentityCacheSeconds} {

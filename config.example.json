@@ -10,6 +10,12 @@
     "provider": "stdout"
   },
   "monitor": {
-    "identity_cache_seconds": 60
+    "identity_cache_seconds": 60,
+    "mode": "openssh",
+    "event_retention_days": 90
+  },
+  "dashboard": {
+    "bind": "local",
+    "port": 8080
   }
 }
