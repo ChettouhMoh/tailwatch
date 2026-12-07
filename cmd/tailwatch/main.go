@@ -96,7 +96,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		defer f.Close()
-		return daemon.Replay(ctx, f)
+		return daemon.ReplayWithNotify(ctx, f, notifier.NewOutput(stdout, nil).Send)
 	}
 
 	dbFile := *dbPath
@@ -182,18 +182,26 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 	}
 
 	maybeMigrateNotification(ctx, db, master, cfg)
-	remote := buildSender(ctx, db, master, cfg)
-	daemon := app.New(cfg, logger, notifier.NewOutput(stdout, remote).Send)
+
+	// Create shared SenderManager for both DeliveryWorker and Dashboard
+	senderMgr := notifier.NewSenderManager(db, master, cfg)
+	if err := senderMgr.Reload(ctx); err != nil {
+		return fmt.Errorf("load notification sender: %w", err)
+	}
+
+	daemon := app.New(cfg, logger, notifier.NewOutput(stdout, nil).Send)
 	daemon.SetDB(db)
 	daemon.SetPersist(persistFunc(db))
-	daemon.StartDeliveryWorker(ctx, notifier.NewOutput(stdout, remote).Send, logger)
+
+	// DeliveryWorker handles remote delivery with retry/backoff using the shared manager
+	daemon.StartDeliveryWorker(ctx, senderMgr, logger)
 	defer daemon.StopDeliveryWorker()
 
 	go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode)
 
 	srv, err := dashboard.New(dashboard.Options{
 		DB: db, MasterKey: master, Config: cfg, Logger: logger,
-		Send: remote, Secure: cfg.Dashboard.Bind == "https",
+		Send: senderMgr, Secure: cfg.Dashboard.Bind == "https",
 	})
 	if err != nil {
 		return err
