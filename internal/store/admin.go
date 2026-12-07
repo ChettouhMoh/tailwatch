@@ -47,9 +47,15 @@ func PutAdmin(ctx context.Context, db *sql.DB, username, passwordHash string) er
 	return err
 }
 
-// UpdatePassword sets a new password hash for the administrator.
+// UpdatePassword sets a new password hash for the administrator and revokes all existing sessions.
 func UpdatePassword(ctx context.Context, db *sql.DB, passwordHash string) error {
-	res, err := db.ExecContext(ctx,
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
 		`UPDATE admin SET password_hash = ?, updated_at = ? WHERE id = 1`,
 		passwordHash, time.Now().Unix())
 	if err != nil {
@@ -58,7 +64,13 @@ func UpdatePassword(ctx context.Context, db *sql.DB, passwordHash string) error 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNoAdmin
 	}
-	return nil
+
+	// Revoke all existing sessions
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id = 1`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 // Session is a server-side dashboard session.
