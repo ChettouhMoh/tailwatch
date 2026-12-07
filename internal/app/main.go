@@ -22,7 +22,12 @@ type App struct {
 	logger  *slog.Logger
 	resolve func(context.Context, netip.Addr) (*tailscale.Device, error)
 	notify  func(context.Context, events.Event) error
+	persist func(context.Context, events.Event) error
 }
+
+// SetPersist registers an optional history sink invoked after an event is
+// delivered. It is nil-safe so the streaming engine works without storage.
+func (a *App) SetPersist(fn func(context.Context, events.Event) error) { a.persist = fn }
 
 func New(cfg *config.Config, logger *slog.Logger, send func(context.Context, events.Event) error) *App {
 	resolver := tailscale.NewResolver(
@@ -66,6 +71,11 @@ func (a *App) finishPending(ctx context.Context, s *checkpoint, path string) err
 	s.Cursor = pending.Cursor
 	s.remember(pending.Event.ID)
 	s.Pending = nil
+	if a.persist != nil {
+		if err := a.persist(ctx, pending.Event); err != nil {
+			return fmt.Errorf("persist event %s: %w", pending.Event.ID, err)
+		}
+	}
 	if path != "" {
 		return s.save(path)
 	}
@@ -126,6 +136,17 @@ func (a *App) Replay(ctx context.Context, reader io.Reader) error {
 }
 
 func (a *App) Follow(ctx context.Context, statePath string, stderr io.Writer) error {
+	return a.followWith(ctx, statePath, stderr, source.Follow)
+}
+
+// FollowMode tails the journal for a specific SSH monitoring mode.
+func (a *App) FollowMode(ctx context.Context, mode source.Mode, sub source.TailscaleSubSource, statePath string, stderr io.Writer) error {
+	return a.followWith(ctx, statePath, stderr, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
+		return source.FollowMode(ctx, mode, sub, since, cursor, stderr, handle)
+	})
+}
+
+func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer, follow func(context.Context, int64, string, io.Writer, func(source.Record) error) error) error {
 	if statePath == "" {
 		return errors.New("live monitoring requires a state file")
 	}
@@ -145,5 +166,5 @@ func (a *App) Follow(ctx context.Context, statePath string, stderr io.Writer) er
 	}
 	a.logger.Info("watching the journal for SSH logins", "state", statePath, "resuming", state.Cursor != "")
 	stream := stream{app: a, state: state, statePath: statePath, lastSave: time.Now()}
-	return source.Follow(ctx, state.Since, state.Cursor, stderr, func(r source.Record) error { return stream.handle(ctx, r) })
+	return follow(ctx, state.Since, state.Cursor, stderr, func(r source.Record) error { return stream.handle(ctx, r) })
 }
