@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><div class="layout">{{template "nav" .}}<main>
+<h1>Notifications</h1>
+<div class="card"><p id="notif_status" class="muted">Loading…</p>
+<div class="row"><label>Provider<select id="np_provider"><option value="stdout">stdout</option><option value="webhook">Webhook</option><option value="telegram">Telegram</option><option value="whatsapp">WhatsApp</option></select></label></div>
+<div class="row"><label class="muted">Webhook URL<input id="np_webhook" placeholder="https://…"></label></div>
+<div class="row"><label class="muted">Telegram chat ID<input id="np_chatid"></label></div>
+<div class="row"><label class="muted">Bot token / access token<input id="np_credential" type="password" autocomplete="off"></label></div>
+<div class="row"><label class="muted">WhatsApp phone_number_id<input id="np_wa_phone"></label><label class="muted">recipient<input id="np_wa_to"></label></div>
+<div class="row"><label class="muted">template<input id="np_wa_tpl"></label><label class="muted">language<input id="np_wa_lang" value="en_US"></label><label class="muted">api_version<input id="np_wa_ver" value="v23.0"></label></div>
+<div class="row"><button onclick="saveNotification()">Save</button><button class="secondary" onclick="testNotification()">Send test</button></div>
+</div>
+</main></div><script src="/static/app.js"></script></body></html>

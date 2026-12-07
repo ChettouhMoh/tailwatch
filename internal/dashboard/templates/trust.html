@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><div class="layout">{{template "nav" .}}<main>
+<h1>Trust &amp; allowlists</h1>
+<div class="card">
+<label>Trusted Tailscale users (one per line)<textarea id="trust_users" rows="4"></textarea></label>
+<label>Trusted device IDs (one per line)<textarea id="trust_devices" rows="4"></textarea></label>
+<label>Trusted IPs (one per line)<textarea id="trust_ips" rows="4"></textarea></label>
+<div class="row"><button onclick="saveTrust()">Save</button></div>
+<p class="muted">Allowlisted logins still produce an event and notification. Trust classification does not suppress events.</p>
+</div>
+</main></div><script src="/static/app.js"></script></body></html>

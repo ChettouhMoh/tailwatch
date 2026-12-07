@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><div class="layout">{{template "nav" .}}<main>
+<h1>Account &amp; security</h1>
+<div class="card">
+<label>Current password<input id="ac_current" type="password" autocomplete="current-password"></label>
+<label>New password (min 12 chars)<input id="ac_new" type="password" autocomplete="new-password"></label>
+<div class="row"><button onclick="changePassword()">Change password</button></div>
+</div>
+<div class="card"><p class="muted">Tailwatch {{.Version}}{{if .Secure}} · HTTPS enforced{{else}} · local HTTP{{end}}</p></div>
+</main></div><script src="/static/app.js"></script></body></html>

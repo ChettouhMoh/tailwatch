@@ -1,0 +1,8 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><div class="layout">{{template "nav" .}}<main>
+<h1>Monitoring</h1>
+<div class="card"><div id="health_box" class="muted">Loading…</div></div>
+<p class="muted">This page reports collector status only. It never changes SSH, Tailscale, ACL or firewall settings.</p>
+</main></div><script src="/static/app.js"></script>
+<script>document.addEventListener('DOMContentLoaded',loadOverview)</script></body></html>

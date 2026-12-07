@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><div class="layout">{{template "nav" .}}<main>
+<h1>SSH events</h1>
+<div class="row">
+<label>Implementation<select id="f_ssh_server"><option value="">Any</option><option value="openssh">OpenSSH</option><option value="tailscale">Tailscale SSH</option></select></label>
+<label>Username<input id="f_username"></label>
+<label>Source IP<input id="f_source_ip"></label>
+<label>Classification<select id="f_classification"><option value="">Any</option><option>TRUSTED</option><option>UNRECOGNIZED_TAILNET</option><option>EXTERNAL</option><option>UNKNOWN</option></select></label>
+<label>Severity<select id="f_severity"><option value="">Any</option><option>NORMAL</option><option>CRITICAL</option></select></label>
+<button onclick="loadEvents()">Filter</button>
+</div>
+<table class="events"><thead><tr><th>Time</th><th>Server</th><th>Impl</th><th>User</th><th>Source IP</th><th>Tailscale</th><th>Device</th><th>Class</th><th>Severity</th></tr></thead>
+<tbody id="events_body"></tbody></table>
+<div id="event_detail" style="display:none"></div>
+</main></div><script src="/static/app.js"></script></body></html>

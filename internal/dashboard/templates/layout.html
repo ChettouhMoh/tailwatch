@@ -1,0 +1,10 @@
+{{define "nav"}}<nav>
+<div class="brand">Tailwatch</div>
+<a href="/overview" class="{{if eq .Active "overview"}}active{{end}}">Overview</a>
+<a href="/events" class="{{if eq .Active "events"}}active{{end}}">SSH events</a>
+<a href="/monitoring" class="{{if eq .Active "monitoring"}}active{{end}}">Monitoring</a>
+<a href="/trust" class="{{if eq .Active "trust"}}active{{end}}">Trust &amp; allowlists</a>
+<a href="/notifications" class="{{if eq .Active "notifications"}}active{{end}}">Notifications</a>
+<a href="/account" class="{{if eq .Active "account"}}active{{end}}">Account</a>
+<a href="/logout">Log out</a>
+</nav>{{end}}

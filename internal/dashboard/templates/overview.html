@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><div class="layout">{{template "nav" .}}<main>
+<h1>Overview</h1>
+<div class="grid">
+<div class="card"><div class="muted">Successful logins</div><div class="stat" id="stat_total">—</div></div>
+<div class="card"><div class="muted">Pending delivery</div><div class="stat" id="stat_pending">—</div></div>
+<div class="card"><div class="muted">Delivery status</div><div class="stat" id="stat_last" style="font-size:16px">—</div></div>
+</div>
+<div class="card"><h1 style="font-size:16px">Collector health</h1><div id="health_box" class="muted">Loading…</div></div>
+</main></div><script src="/static/app.js"></script></body></html>
