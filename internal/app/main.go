@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -14,20 +15,41 @@ import (
 	"tailwatch/internal/events"
 	"tailwatch/internal/monitor"
 	"tailwatch/internal/source"
+	"tailwatch/internal/store"
 	"tailwatch/internal/tailscale"
 )
 
 type App struct {
-	cfg     *config.Config
-	logger  *slog.Logger
-	resolve func(context.Context, netip.Addr) (*tailscale.Device, error)
-	notify  func(context.Context, events.Event) error
-	persist func(context.Context, events.Event) error
+	cfg        *config.Config
+	logger     *slog.Logger
+	resolve    func(context.Context, netip.Addr) (*tailscale.Device, error)
+	notify     func(context.Context, events.Event) error
+	persist    func(context.Context, events.Event) error
+	deliveryW  *store.DeliveryWorker
+	db         *sql.DB
 }
 
 // SetPersist registers an optional history sink invoked after an event is
 // delivered. It is nil-safe so the streaming engine works without storage.
 func (a *App) SetPersist(fn func(context.Context, events.Event) error) { a.persist = fn }
+
+// SetDB sets the database for the app (used for the new delivery worker).
+func (a *App) SetDB(db *sql.DB) { a.db = db }
+
+// StartDeliveryWorker starts the background delivery worker.
+func (a *App) StartDeliveryWorker(ctx context.Context, sender func(context.Context, events.Event) error, logger *slog.Logger) {
+	if a.db != nil {
+		a.deliveryW = store.NewDeliveryWorker(a.db, sender, logger)
+		a.deliveryW.Start(ctx)
+	}
+}
+
+// StopDeliveryWorker stops the background delivery worker.
+func (a *App) StopDeliveryWorker() {
+	if a.deliveryW != nil {
+		a.deliveryW.Stop()
+	}
+}
 
 func New(cfg *config.Config, logger *slog.Logger, send func(context.Context, events.Event) error) *App {
 	resolver := tailscale.NewResolver(
@@ -71,6 +93,8 @@ func (a *App) finishPending(ctx context.Context, s *checkpoint, path string) err
 	s.Cursor = pending.Cursor
 	s.remember(pending.Event.ID)
 	s.Pending = nil
+	// The event is already persisted via store.Append in handle(). 
+	// Just mark the outbox as delivered since delivery succeeded.
 	if a.persist != nil {
 		if err := a.persist(ctx, pending.Event); err != nil {
 			return fmt.Errorf("persist event %s: %w", pending.Event.ID, err)
@@ -112,6 +136,13 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 	event, err := s.app.event(ctx, *session)
 	if err != nil {
 		return err
+	}
+	// Persist the event atomically with outbox entry and checkpoint
+	if s.app.persist != nil {
+		ev := store.FromEvent(event)
+		if _, err := store.Append(ctx, s.app.db, store.AppendTx{Event: ev, Checkpoint: record.Cursor}); err != nil {
+			return fmt.Errorf("append event: %w", err)
+		}
 	}
 	s.state.Pending = &pendingEvent{Cursor: record.Cursor, Event: event}
 	if s.statePath != "" {
