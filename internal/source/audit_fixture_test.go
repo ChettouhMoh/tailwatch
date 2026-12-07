@@ -36,7 +36,7 @@ func TestReadAuditFixture(t *testing.T) {
 	if len(sessions) != 2 {
 		t.Fatalf("expected 2 sessions, got %d: %v", len(sessions), sessions)
 	}
-	if sessions[0] != "tailscale-audit-900" {
+	if sessions[0] != "tailscale-audit-1768468810.100:900" {
 		t.Fatalf("unexpected first id %q", sessions[0])
 	}
 }

@@ -137,7 +137,8 @@ func auditSession(a *auditLogin, fallbackID string) events.Session {
 	}
 }
 
-// auditSerial parses the serial from an audit(epoch:serial) fragment.
+// auditSerial parses the complete audit identifier from an audit(epoch:serial) fragment.
+// Returns the full identifier including epoch and serial (e.g., "1768468800.123:456").
 func auditSerial(msg string) string {
 	idx := strings.Index(msg, "audit(")
 	if idx < 0 {
@@ -148,11 +149,7 @@ func auditSerial(msg string) string {
 	if end < 0 {
 		return ""
 	}
-	serial := rest[:end]
-	if colon := strings.LastIndex(serial, ":"); colon >= 0 {
-		return serial[colon+1:]
-	}
-	return serial
+	return rest[:end] // Return full epoch:serial
 }
 
 // parseAuditRecord recognizes a successful Tailscale SSH login from either a

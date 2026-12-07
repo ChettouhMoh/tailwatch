@@ -24,11 +24,11 @@ func TestParseAuditJournald(t *testing.T) {
 	if a.TailscaleUs != "alice@example.com" || a.NodeName != "mohamed-laptop" || a.NodeID != "67890" {
 		t.Fatalf("identity wrong: %+v", a)
 	}
-	if a.Serial != "456" {
-		t.Fatalf("serial = %q, want 456", a.Serial)
+	if a.Serial != "1768468800.123:456" {
+		t.Fatalf("serial = %q, want 1768468800.123:456", a.Serial)
 	}
 	s := auditSession(a, "cursor-x")
-	if s.ID != "tailscale-audit-456" {
+	if s.ID != "tailscale-audit-1768468800.123:456" {
 		t.Fatalf("session id = %q", s.ID)
 	}
 	if s.SSHUsername != "deploy" || s.TailscaleUserIdentity != "alice@example.com" {
@@ -90,7 +90,7 @@ func TestAuditFieldsQuoted(t *testing.T) {
 }
 
 func TestAuditSerial(t *testing.T) {
-	if got := auditSerial(`msg=audit(1768468800.123:456):`); got != "456" {
+	if got := auditSerial(`msg=audit(1768468800.123:456):`); got != "1768468800.123:456" {
 		t.Fatalf("serial = %q", got)
 	}
 	if got := auditSerial(`no serial here`); got != "" {
