@@ -14,6 +14,7 @@ import (
 	"tailwatch/internal/config"
 	"tailwatch/internal/events"
 	"tailwatch/internal/monitor"
+	"tailwatch/internal/notifier"
 	"tailwatch/internal/source"
 	"tailwatch/internal/store"
 	"tailwatch/internal/tailscale"
@@ -37,9 +38,9 @@ func (a *App) SetPersist(fn func(context.Context, events.Event) error) { a.persi
 func (a *App) SetDB(db *sql.DB) { a.db = db }
 
 // StartDeliveryWorker starts the background delivery worker.
-func (a *App) StartDeliveryWorker(ctx context.Context, sender func(context.Context, events.Event) error, logger *slog.Logger) {
+func (a *App) StartDeliveryWorker(ctx context.Context, sender notifier.Sender, logger *slog.Logger) {
 	if a.db != nil {
-		a.deliveryW = store.NewDeliveryWorker(a.db, sender, logger)
+		a.deliveryW = store.NewDeliveryWorker(a.db, sender.Send, logger)
 		a.deliveryW.Start(ctx)
 	}
 }
@@ -84,18 +85,21 @@ func (a *App) event(ctx context.Context, session events.Session) (events.Event, 
 	return event, nil
 }
 
-// finishPending advances the cursor only after all configured outputs acknowledge the event.
+// finishPending advances the cursor after the event has been persisted to the outbox.
+// For replay mode (no persist), it sends directly to the notify function for local output.
+// For live mode, the DeliveryWorker handles remote delivery via the outbox.
 func (a *App) finishPending(ctx context.Context, s *checkpoint, path string) error {
 	pending := s.Pending
-	if err := a.notify(ctx, pending.Event); err != nil {
-		return fmt.Errorf("deliver session %s: %w", pending.Event.ID, err)
-	}
 	s.Cursor = pending.Cursor
 	s.remember(pending.Event.ID)
 	s.Pending = nil
-	// The event is already persisted via store.Append in handle(). 
-	// Just mark the outbox as delivered since delivery succeeded.
-	if a.persist != nil {
+	// For replay mode (no persist), send directly to notify for local output.
+	// For live mode, the DeliveryWorker handles remote delivery via the outbox.
+	if a.persist == nil {
+		if err := a.notify(ctx, pending.Event); err != nil {
+			return fmt.Errorf("deliver session %s: %w", pending.Event.ID, err)
+		}
+	} else if a.persist != nil {
 		if err := a.persist(ctx, pending.Event); err != nil {
 			return fmt.Errorf("persist event %s: %w", pending.Event.ID, err)
 		}
@@ -164,6 +168,15 @@ func (a *App) Replay(ctx context.Context, reader io.Reader) error {
 	err := source.Read(ctx, reader, func(r source.Record) error { return stream.handle(ctx, r) })
 	a.logger.Info("journal replay finished", "sessions", stream.delivered, "malformed", stream.malformed)
 	return err
+}
+
+// ReplayWithNotify replays the journal and sends events to the provided notify function.
+// This is used for replay mode where events should be printed to stdout but not sent remotely.
+func (a *App) ReplayWithNotify(ctx context.Context, reader io.Reader, notify func(context.Context, events.Event) error) error {
+	oldNotify := a.notify
+	a.notify = notify
+	defer func() { a.notify = oldNotify }()
+	return a.Replay(ctx, reader)
 }
 
 func (a *App) Follow(ctx context.Context, statePath string, stderr io.Writer) error {
