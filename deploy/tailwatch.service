@@ -5,8 +5,9 @@ After=systemd-journald.service
 [Service]
 Type=exec
 LoadCredential=tailwatch-channel:/etc/tailwatch/channel.json
+LoadCredential=-tailwatch-bootstrap:/etc/tailwatch/bootstrap.json
 ExecStartPre=/usr/bin/tailwatch -check -config /etc/tailwatch/config.json -channel %d/tailwatch-channel
-ExecStart=/usr/bin/tailwatch -config /etc/tailwatch/config.json -channel %d/tailwatch-channel -state /var/lib/tailwatch/journal.json
+ExecStart=/usr/bin/tailwatch -config /etc/tailwatch/config.json -channel %d/tailwatch-channel -bootstrap %d/tailwatch-bootstrap -state /var/lib/tailwatch/journal.json
 DynamicUser=yes
 SupplementaryGroups=systemd-journal
 StateDirectory=tailwatch

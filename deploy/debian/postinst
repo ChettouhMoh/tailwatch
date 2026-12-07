@@ -5,6 +5,10 @@ set -eu
 # Append mode creates the file on first install and preserves it on upgrades.
 (umask 077 && : >> /etc/tailwatch/channel.json)
 chmod 0600 /etc/tailwatch/channel.json
+# The one-time bootstrap credential is created by `tailwatch setup` (root, 0600).
+# Create an empty placeholder so the optional systemd credential always resolves.
+(umask 077 && : >> /etc/tailwatch/bootstrap.json)
+chmod 0600 /etc/tailwatch/bootstrap.json
 unit=tailwatch.service
 deb-systemd-helper unmask "$unit" >/dev/null
 if deb-systemd-helper --quiet was-enabled "$unit"; then
@@ -19,4 +23,4 @@ if [ -d /run/systemd/system ]; then
         deb-systemd-invoke restart "$unit"
     fi
 fi
-echo "Run sudo tailwatch-setup to choose where to send SSH login alerts."
+echo "Run sudo tailwatch setup to create the dashboard administrator and choose monitoring options."

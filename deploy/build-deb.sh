@@ -46,8 +46,9 @@ Architecture: $arch
 Section: admin
 Priority: optional
 Maintainer: Tailwatch maintainers <noreply@github.com>
-Depends: systemd (>= 249), init-system-helpers, python3 (>= 3.8), ca-certificates
-Description: SSH login notifications for Linux servers
- Monitors successful OpenSSH and Tailscale SSH logins in the system journal.
+Depends: systemd (>= 249), init-system-helpers, ca-certificates
+Description: SSH login monitoring for Linux servers
+ Monitors successful OpenSSH and Tailscale SSH logins in the system journal
+ and serves an authenticated web dashboard with persistent event history.
 EOF
 dpkg-deb --root-owner-group --build "$tree" "$output"
