@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"time"
+
+	"tailwatch/internal/events"
 )
 
 // OutboxItem is a pending notification delivery.
@@ -114,3 +117,79 @@ func Backoff(attempts int) time.Duration {
 	}
 	return d
 }
+
+// DeliveryWorker processes pending outbox entries.
+type DeliveryWorker struct {
+	db          *sql.DB
+	sender      func(context.Context, events.Event) error
+	logger      *slog.Logger
+	pollInterval time.Duration
+	stopCh      chan struct{}
+}
+
+func NewDeliveryWorker(db *sql.DB, sender func(context.Context, events.Event) error, logger *slog.Logger) *DeliveryWorker {
+	return &DeliveryWorker{
+		db:           db,
+		sender:       sender,
+		logger:       logger,
+		pollInterval: 10 * time.Second,
+		stopCh:       make(chan struct{}),
+	}
+}
+
+func (w *DeliveryWorker) Start(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(w.pollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.stopCh:
+				return
+			case <-ticker.C:
+				w.processPending(ctx)
+			}
+		}
+	}()
+}
+
+func (w *DeliveryWorker) Stop() {
+	close(w.stopCh)
+}
+
+func (w *DeliveryWorker) processPending(ctx context.Context) {
+	items, err := ClaimOutbox(ctx, w.db, 50)
+	if err != nil {
+		w.logger.Error("claim outbox", "error", err)
+		return
+	}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		event, err := GetEvent(ctx, w.db, item.EventID)
+		if err != nil {
+			w.logger.Error("get event for delivery", "event_id", item.EventID, "error", err)
+			continue
+		}
+		if event == nil {
+			w.logger.Error("event not found for delivery", "event_id", item.EventID)
+			MarkFailed(ctx, w.db, item.ID, "event not found")
+			continue
+		}
+		sendErr := w.sender(ctx, ToNotifierEvent(*event))
+		if sendErr != nil {
+			w.logger.Warn("delivery failed", "event_id", item.EventID, "attempt", item.Attempts+1, "error", sendErr)
+			if err := MarkFailed(ctx, w.db, item.ID, sendErr.Error()); err != nil {
+				w.logger.Error("mark failed", "error", err)
+			}
+			continue
+		}
+		if err := MarkDelivered(ctx, w.db, item.ID); err != nil {
+			w.logger.Error("mark delivered", "error", err)
+		}
+	}
+}
+
+// EventFilter narrows an event history query. Empty fields are ignored.

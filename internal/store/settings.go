@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/netip"
 )
 
 // GetSetting returns a stored setting value and whether it was present.
@@ -31,6 +33,82 @@ func PutSetting(ctx context.Context, db *sql.DB, key, value string) error {
 func DeleteSetting(ctx context.Context, db *sql.DB, key string) error {
 	_, err := db.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, key)
 	return err
+}
+
+// GetTrustedUsers returns the list of trusted Tailscale users.
+func GetTrustedUsers(ctx context.Context, db *sql.DB) ([]string, error) {
+	raw, ok, err := GetSetting(ctx, db, "trusted_users")
+	if err != nil || !ok {
+		return nil, err
+	}
+	var users []string
+	if err := json.Unmarshal([]byte(raw), &users); err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
+// PutTrustedUsers stores the list of trusted Tailscale users.
+func PutTrustedUsers(ctx context.Context, db *sql.DB, users []string) error {
+	data, err := json.Marshal(users)
+	if err != nil {
+		return err
+	}
+	return PutSetting(context.Background(), db, "trusted_users", string(data))
+}
+
+// GetTrustedDeviceIDs returns the list of trusted device IDs.
+func GetTrustedDeviceIDs(ctx context.Context, db *sql.DB) ([]string, error) {
+	raw, ok, err := GetSetting(ctx, db, "trusted_device_ids")
+	if err != nil || !ok {
+		return nil, err
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// PutTrustedDeviceIDs stores the list of trusted device IDs.
+func PutTrustedDeviceIDs(ctx context.Context, db *sql.DB, ids []string) error {
+	data, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	return PutSetting(context.Background(), db, "trusted_device_ids", string(data))
+}
+
+// GetTrustedIPs returns the list of trusted IP addresses.
+func GetTrustedIPs(ctx context.Context, db *sql.DB) ([]netip.Addr, error) {
+	raw, ok, err := GetSetting(ctx, db, "trusted_ips")
+	if err != nil || !ok {
+		return nil, err
+	}
+	var ipsStr []string
+	if err := json.Unmarshal([]byte(raw), &ipsStr); err != nil {
+		return nil, err
+	}
+	var ips []netip.Addr
+	for _, s := range ipsStr {
+		if ip, err := netip.ParseAddr(s); err == nil {
+			ips = append(ips, ip.Unmap())
+		}
+	}
+	return ips, nil
+}
+
+// PutTrustedIPs stores the list of trusted IP addresses.
+func PutTrustedIPs(ctx context.Context, db *sql.DB, ips []netip.Addr) error {
+	var ipsStr []string
+	for _, ip := range ips {
+		ipsStr = append(ipsStr, ip.String())
+	}
+	data, err := json.Marshal(ipsStr)
+	if err != nil {
+		return err
+	}
+	return PutSetting(context.Background(), db, "trusted_ips", string(data))
 }
 
 // GetCheckpoint returns the opaque checkpoint blob for a named source kind.
