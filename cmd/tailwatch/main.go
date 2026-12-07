@@ -2,18 +2,34 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
+
+	"golang.org/x/term"
 
 	"tailwatch/internal/app"
 	"tailwatch/internal/config"
+	"tailwatch/internal/crypto"
+	"tailwatch/internal/dashboard"
+	"tailwatch/internal/events"
 	"tailwatch/internal/notifier"
+	"tailwatch/internal/setup"
+	"tailwatch/internal/source"
+	"tailwatch/internal/store"
 )
 
 func main() {
@@ -26,12 +42,23 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "setup":
+			return runSetup(ctx, args[1:], stdout, stderr)
+		case "admin":
+			return runAdmin(ctx, args[1:], stdout, stderr)
+		}
+	}
+
 	flags := flag.NewFlagSet("tailwatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "config.json", "Path to the JSON configuration")
 	channelPath := flags.String("channel", "", "Path to the private notification channel configuration")
+	bootstrapPath := flags.String("bootstrap", "", "Path to the one-time bootstrap credential")
 	check := flags.Bool("check", false, "Validate settings and credential format, then exit")
 	state := flags.String("state", "tailwatch-state.json", "Path to the live journal checkpoint")
+	dbPath := flags.String("db", "", "Path to the SQLite database (default: alongside -state)")
 	replay := flags.String("replay", "", "Read a journal JSON-lines file once and print events to stdout")
 	verbose := flags.Bool("verbose", false, "Enable debug logging on stderr")
 	if err := flags.Parse(args); err != nil {
@@ -52,25 +79,254 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		level = slog.LevelDebug
 	}
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
-	var remote notifier.Sender
-	if *replay == "" {
-		remote, err = notifier.Remote(cfg.Notification)
-		if err != nil {
+
+	if *check {
+		if _, err := notifier.Remote(cfg.Notification); err != nil {
 			return err
 		}
-	}
-	if *check {
 		fmt.Fprintf(stdout, "Configuration valid (%s).\n", cfg.Notification.Provider)
 		return nil
 	}
-	daemon := app.New(cfg, logger, notifier.NewOutput(stdout, remote).Send)
-	if *replay == "" {
-		return daemon.Follow(ctx, *state, stderr)
+
+	if *replay != "" {
+		// Replay prints locally and never contacts a remote provider.
+		daemon := app.New(cfg, logger, notifier.NewOutput(stdout, nil).Send)
+		f, err := os.Open(*replay)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return daemon.Replay(ctx, f)
 	}
-	f, err := os.Open(*replay)
+
+	dbFile := *dbPath
+	if dbFile == "" {
+		dbFile = filepath.Join(filepath.Dir(*state), "tailwatch.db")
+	}
+	return serve(ctx, cfg, dbFile, *bootstrapPath, *state, stdout, stderr, logger)
+}
+
+func runSetup(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "/etc/tailwatch/config.json", "Path to the JSON configuration")
+	bootstrapPath := flags.String("bootstrap", "/etc/tailwatch/bootstrap.json", "Path to the bootstrap credential")
+	stateDir := flags.String("state-dir", "/var/lib/tailwatch", "Service state directory")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	return setup.Run(ctx, setup.Options{
+		ConfigPath:    *configPath,
+		BootstrapPath: *bootstrapPath,
+		StateDir:      *stateDir,
+		Streams:       setup.Streams{In: os.Stdin, Out: stdout, Err: stderr, Interactive: true},
+		Restart: func(ctx context.Context) error {
+			if out, err := runCommand("systemctl", "restart", "tailwatch"); err != nil {
+				return fmt.Errorf("systemctl restart tailwatch: %s", strings.TrimSpace(out))
+			}
+			return nil
+		},
+	})
+}
+
+func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] != "reset-password" {
+		return errors.New("usage: tailwatch admin reset-password")
+	}
+	flags := flag.NewFlagSet("reset-password", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	dbPath := flags.String("db", "/var/lib/tailwatch/tailwatch.db", "Path to the SQLite database")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	db, err := store.Open(*dbPath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return daemon.Replay(ctx, f)
+	defer db.Close()
+	fmt.Fprint(stdout, "New dashboard administrator password: ")
+	pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(stdout)
+	if err != nil {
+		return err
+	}
+	if len(pw) < 12 {
+		return errors.New("password must be at least 12 characters")
+	}
+	hash, err := crypto.HashPassword(string(pw))
+	if err != nil {
+		return err
+	}
+	if err := store.UpdatePassword(ctx, db, hash); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "Password updated.")
+	return nil
+}
+
+// serve runs the collector and the embedded dashboard together.
+func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, statePath string, stdout, stderr io.Writer, logger *slog.Logger) error {
+	db, err := store.Open(dbFile)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	boot, _, _ := store.ReadBootstrap(bootstrapPath)
+	if err := store.Provision(ctx, db, filepath.Dir(dbFile), boot); err != nil {
+		return fmt.Errorf("provision: %w", err)
+	}
+	master, err := store.LoadMasterKey(filepath.Dir(dbFile))
+	if err != nil {
+		return fmt.Errorf("master key: %w", err)
+	}
+
+	maybeMigrateNotification(ctx, db, master, cfg)
+	remote := buildSender(ctx, db, master, cfg)
+	daemon := app.New(cfg, logger, notifier.NewOutput(stdout, remote).Send)
+	daemon.SetPersist(persistFunc(db))
+
+	go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode)
+
+	srv, err := dashboard.New(dashboard.Options{
+		DB: db, MasterKey: master, Config: cfg, Logger: logger,
+		Send: remote, Secure: cfg.Dashboard.Bind == "https",
+	})
+	if err != nil {
+		return err
+	}
+	httpSrv, err := startHTTP(cfg, srv.Handler())
+	if err != nil {
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	mode := source.ModeOpenSSH
+	sub := source.SubAudit
+	if cfg.Monitor.Mode == "tailscale" {
+		mode = source.ModeTailscale
+		_, sub = source.Detect(ctx, mode, cfg.Tailscale.Binary)
+	}
+	logger.Info("tailwatch started", "mode", mode, "dashboard", cfg.Dashboard.Bind, "db", dbFile)
+	if err := daemon.FollowMode(ctx, mode, sub, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
+		logger.Warn("collector stopped", "error", err)
+	}
+	return ctx.Err()
+}
+
+func startHTTP(cfg *config.Config, h http.Handler) (*http.Server, error) {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	switch cfg.Dashboard.Bind {
+	case "https":
+		srv.Addr = fmt.Sprintf(":%d", cfg.Dashboard.Port)
+		ln, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			return nil, err
+		}
+		go srv.ServeTLS(ln, cfg.Dashboard.TLSCert, cfg.Dashboard.TLSKey)
+		return srv, nil
+	case "tailscale":
+		ip := tailscaleIPv4()
+		if ip == "" {
+			return nil, errors.New("tailscale dashboard selected but no Tailscale IPv4 address is available")
+		}
+		srv.Addr = net.JoinHostPort(ip, fmt.Sprint(cfg.Dashboard.Port))
+	default:
+		srv.Addr = fmt.Sprintf("127.0.0.1:%d", cfg.Dashboard.Port)
+	}
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return nil, err
+	}
+	go srv.Serve(ln)
+	return srv, nil
+}
+
+func tailscaleIPv4() string {
+	out, err := runCommand("tailscale", "ip", "-4")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// persistFunc records delivered events in history and reconciles the outbox.
+func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
+	return func(ctx context.Context, e events.Event) error {
+		ev := store.FromEvent(e)
+		if _, err := store.Append(ctx, db, store.AppendTx{Event: ev}); err != nil {
+			return err
+		}
+		return store.MarkOutboxDeliveredByEvent(ctx, db, ev.ID)
+	}
+}
+
+func healthLoop(ctx context.Context, db *sql.DB, binary, mode string) {
+	record := func() {
+		h, _ := source.Detect(ctx, source.Mode(mode), binary)
+		if data, err := json.Marshal(h); err == nil {
+			store.PutHealth(ctx, db, string(data))
+		}
+	}
+	record()
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			record()
+		}
+	}
+}
+
+func buildSender(ctx context.Context, db *sql.DB, master []byte, cfg *config.Config) notifier.Sender {
+	raw, ok, _ := store.GetSetting(ctx, db, "notification_config")
+	if !ok {
+		sender, _ := notifier.Remote(cfg.Notification)
+		return sender
+	}
+	var stored struct {
+		Provider   string `json:"provider"`
+		WebhookURL string `json:"webhook_url"`
+		Credential string `json:"credential"`
+		Telegram   struct {
+			ChatID string `json:"chat_id"`
+		} `json:"telegram"`
+		WhatsApp config.WhatsAppConfig `json:"whatsapp"`
+	}
+	if json.Unmarshal([]byte(raw), &stored) != nil {
+		sender, _ := notifier.Remote(cfg.Notification)
+		return sender
+	}
+	nc := config.NotificationConfig{Provider: stored.Provider, WebhookURL: stored.WebhookURL}
+	nc.Telegram.ChatID = stored.Telegram.ChatID
+	nc.WhatsApp = stored.WhatsApp
+	if stored.Credential != "" {
+		secret, err := crypto.Decrypt(master, stored.Credential)
+		if err != nil {
+			return nil
+		}
+		if stored.Provider == "webhook" {
+			nc.WebhookURL = secret
+		} else {
+			nc = nc.WithCredential(secret)
+		}
+	}
+	sender, err := notifier.Remote(nc)
+	if err != nil {
+		return nil
+	}
+	return sender
+}
+
+func runCommand(name string, args ...string) (string, error) {
+	out, err := exec.Command(name, args...).Output()
+	return string(out), err
 }
