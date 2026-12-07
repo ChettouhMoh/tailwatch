@@ -30,7 +30,7 @@ type Server struct {
 	master     []byte
 	cfg        *config.Config
 	logger     *slog.Logger
-	send       notifier.Sender
+	send       *notifier.SenderManager
 	tmpl       *template.Template
 	limiter    *loginLimiter
 	secure     bool
@@ -43,7 +43,7 @@ type Options struct {
 	MasterKey  []byte
 	Config     *config.Config
 	Logger     *slog.Logger
-	Send       notifier.Sender
+	Send       *notifier.SenderManager
 	Secure     bool
 	SessionTTL time.Duration
 }
@@ -59,9 +59,15 @@ func New(opts Options) (*Server, error) {
 		ttl = 12 * time.Hour
 	}
 	return &Server{
-		db: opts.DB, master: opts.MasterKey, cfg: opts.Config,
-		logger: opts.Logger, send: opts.Send, tmpl: tmpl,
-		limiter: newLoginLimiter(), secure: opts.Secure, sessionTTL: ttl,
+		db:         opts.DB,
+		master:     opts.MasterKey,
+		cfg:        opts.Config,
+		logger:     opts.Logger,
+		send:       opts.Send,
+		tmpl:       tmpl,
+		limiter:    newLoginLimiter(),
+		secure:     opts.Secure,
+		sessionTTL: ttl,
 	}, nil
 }
 

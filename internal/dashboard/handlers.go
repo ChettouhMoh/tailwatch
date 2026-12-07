@@ -3,15 +3,11 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
-	"tailwatch/internal/config"
 	"tailwatch/internal/crypto"
-	"tailwatch/internal/notifier"
 	"tailwatch/internal/store"
 )
 
@@ -271,10 +267,6 @@ func (s *Server) apiNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiTestNotification(w http.ResponseWriter, r *http.Request) {
-	if s.send == nil {
-		writeError(w, http.StatusBadRequest, "no remote provider configured")
-		return
-	}
 	e := store.Event{
 		ID: "test", TS: time.Now().UTC(), Server: "tailwatch", SSHServer: "test",
 		SSHUsername: "test", Classification: "TRUSTED", Severity: "NORMAL",
@@ -324,73 +316,7 @@ func (s *Server) apiChangePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
-// reloadSender rebuilds and replaces the notification sender with the current configuration.
+// reloadSender reloads the notification sender from the stored configuration.
 func (s *Server) reloadSender() error {
-	raw, ok, _ := store.GetSetting(context.Background(), s.db, "notification_config")
-	if !ok {
-		s.send = nil
-		return nil
-	}
-	var stored notificationConfig
-	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
-		return err
-	}
-	var sender notifier.Sender
-	switch stored.Provider {
-	case "stdout":
-		sender = nil
-	case "webhook":
-		if stored.WebhookURL == "" {
-			return errors.New("webhook URL not configured")
-		}
-		webhookURL, err := decryptCredential(s.master, stored.WebhookURL)
-		if err != nil {
-			return fmt.Errorf("decrypt webhook URL: %w", err)
-		}
-		sender, err = notifier.Remote(config.NotificationConfig{Provider: "webhook", WebhookURL: webhookURL})
-		if err != nil {
-			return err
-		}
-	case "telegram":
-		if stored.Credential == "" {
-			return errors.New("telegram credential not configured")
-		}
-		token, err := decryptCredential(s.master, stored.Credential)
-		if err != nil {
-			return fmt.Errorf("decrypt telegram token: %w", err)
-		}
-		chatID := stored.Telegram["chat_id"]
-		sender, err = notifier.Remote(config.NotificationConfig{
-			Provider: "telegram",
-			Telegram: struct{ ChatID string `json:"chat_id"` }{ChatID: chatID},
-		}.WithCredential(token))
-		if err != nil {
-			return err
-		}
-	case "whatsapp":
-		if stored.Credential == "" {
-			return errors.New("whatsapp credential not configured")
-		}
-		token, err := decryptCredential(s.master, stored.Credential)
-		if err != nil {
-			return fmt.Errorf("decrypt whatsapp token: %w", err)
-		}
-		sender, err = notifier.Remote(config.NotificationConfig{
-			Provider: "whatsapp",
-			WhatsApp: config.WhatsAppConfig{
-				PhoneNumberID: stored.WhatsApp["phone_number_id"],
-				Recipient:     stored.WhatsApp["recipient"],
-				Template:      stored.WhatsApp["template"],
-				Language:      stored.WhatsApp["language"],
-				APIVersion:    stored.WhatsApp["api_version"],
-			},
-		}.WithCredential(token))
-		if err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("unknown provider %q", stored.Provider)
-	}
-	s.send = sender
-	return nil
+	return s.send.Reload(context.Background())
 }

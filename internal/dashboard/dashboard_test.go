@@ -12,6 +12,7 @@ import (
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/crypto"
+	"tailwatch/internal/notifier"
 	"tailwatch/internal/store"
 )
 
@@ -27,7 +28,8 @@ func newServer(t *testing.T) (*Server, *sql.DB) {
 		t.Fatal(err)
 	}
 	key, _ := crypto.NewMasterKey()
-	s, err := New(Options{DB: db, MasterKey: key, Config: &config.Config{}, Secure: false})
+	senderMgr := notifier.NewSenderManager(db, key, &config.Config{})
+	s, err := New(Options{DB: db, MasterKey: key, Config: &config.Config{}, Secure: false, Send: senderMgr})
 	if err != nil {
 		t.Fatal(err)
 	}
