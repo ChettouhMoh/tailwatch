@@ -43,7 +43,7 @@ type Options struct {
 	StateDir      string
 	Streams       Streams
 	// Detect probes the host; defaults to source.Detect when nil.
-	Detect func(ctx context.Context) (source.Health, source.TailscaleSubSource)
+	Detect func(ctx context.Context) (source.Health, source.TailscaleSubSource, source.AuditSource)
 	// Restart restarts the service; nil skips (foreground/non-systemd).
 	Restart func(ctx context.Context) error
 }
@@ -94,11 +94,11 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	// Step 2 — monitoring mode.
-	health, sub := source.Health{}, source.SubAudit
+	health, sub, _ := source.Health{}, source.SubAudit, source.AuditSourceJournal
 	if opts.Detect != nil {
-		health, sub = opts.Detect(ctx)
+		health, sub, _ = opts.Detect(ctx)
 	} else {
-		health, sub = source.Detect(ctx, source.ModeOpenSSH, "tailscale")
+		health, sub, _ = source.Detect(ctx, source.ModeOpenSSH, "tailscale")
 	}
 	mode, err := promptMode(r, opts.Streams, health)
 	if err != nil {

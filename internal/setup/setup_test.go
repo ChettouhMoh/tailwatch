@@ -22,8 +22,8 @@ func testOpts(t *testing.T, input string) (Options, *bytes.Buffer, *bytes.Buffer
 		BootstrapPath: filepath.Join(dir, "bootstrap.json"),
 		StateDir:      dir,
 		Streams:       Streams{In: strings.NewReader(input), Out: &out, Err: &errb},
-		Detect: func(context.Context) (source.Health, source.TailscaleSubSource) {
-			return source.Health{OpenSSHSource: true, TailscaleInstalled: true, TailscaleSSH: true}, source.SubAudit
+		Detect: func(context.Context) (source.Health, source.TailscaleSubSource, source.AuditSource) {
+			return source.Health{OpenSSHSource: true, TailscaleInstalled: true, TailscaleSSH: true}, source.SubAudit, source.AuditSourceJournal
 		},
 	}
 	return opts, &out, &errb
