@@ -101,14 +101,14 @@ func TestOutboxLifecycle(t *testing.T) {
 	ctx, db := newTestDB(t)
 	Append(ctx, db, AppendTx{Event: sampleEvent("e1", time.Now())})
 
-	items, err := ClaimOutbox(ctx, db, 10, "test-worker")
-	if err != nil || len(items) != 1 {
-		t.Fatalf("claim=%d err=%v", len(items), err)
+	item, err := ClaimOutbox(ctx, db, "test-worker")
+	if err != nil || item.ID == 0 {
+		t.Fatalf("claim err=%v id=%d", err, item.ID)
 	}
-	if items[0].Attempts != 1 {
-		t.Fatalf("expected attempt increment, got %d", items[0].Attempts)
+	if item.Attempts != 1 {
+		t.Fatalf("expected attempt increment, got %d", item.Attempts)
 	}
-	if err := MarkDelivered(ctx, db, items[0].ID, "test-worker"); err != nil {
+	if err := MarkDelivered(ctx, db, item.ID, "test-worker"); err != nil {
 		t.Fatal(err)
 	}
 	pending, _ := PendingCount(ctx, db)

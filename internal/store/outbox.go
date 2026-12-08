@@ -22,16 +22,16 @@ type OutboxItem struct {
 	ClaimUntil  int64
 }
 
-// ClaimOutbox atomically claims up to limit undelivered outbox items that are
-// ready for retry, oldest first. It reserves them for the given worker ID.
-// Returns claimed items with their attempt count incremented.
-func ClaimOutbox(ctx context.Context, db *sql.DB, limit int, workerID string) ([]OutboxItem, error) {
+// ClaimOutbox atomically claims one undelivered outbox item that is
+// ready for retry, oldest first. It reserves it for the given worker ID.
+// Returns claimed item with its attempt count incremented.
+func ClaimOutbox(ctx context.Context, db *sql.DB, workerID string) (OutboxItem, error) {
 	now := time.Now().Unix()
 	claimUntil := now + 300 // 5 minutes claim duration
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return OutboxItem{}, err
 	}
 	defer tx.Rollback()
 
@@ -40,44 +40,39 @@ func ClaimOutbox(ctx context.Context, db *sql.DB, limit int, workerID string) ([
 		WHERE delivered = 0
 		  AND (next_attempt_at = 0 OR next_attempt_at <= ?)
 		  AND (claimed_by = '' OR claim_until <= ?)
-		ORDER BY id LIMIT ?`, now, now, limit)
+		ORDER BY id LIMIT 1`, now, now)
 	if err != nil {
-		return nil, err
+		return OutboxItem{}, err
 	}
-	var items []OutboxItem
-	for rows.Next() {
-		var it OutboxItem
-		if err := rows.Scan(&it.ID, &it.EventID, &it.Attempts, &it.LastError); err != nil {
-			rows.Close()
-			return nil, err
+	var item OutboxItem
+	if !rows.Next() {
+		rows.Close()
+		if err := tx.Commit(); err != nil {
+			return OutboxItem{}, err
 		}
-		items = append(items, it)
+		return OutboxItem{}, nil
+	}
+	if err := rows.Scan(&item.ID, &item.EventID, &item.Attempts, &item.LastError); err != nil {
+		rows.Close()
+		return OutboxItem{}, err
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(items) == 0 {
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return items, nil
+		return OutboxItem{}, err
 	}
 
-	for i := range items {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE outbox SET attempts = attempts + 1, claimed_by = ?, claim_until = ? WHERE id = ?`,
-			workerID, claimUntil, items[i].ID); err != nil {
-			return nil, err
-		}
-		items[i].Attempts++
-		items[i].ClaimedBy = workerID
-		items[i].ClaimUntil = claimUntil
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE outbox SET attempts = attempts + 1, claimed_by = ?, claim_until = ? WHERE id = ?`,
+		workerID, claimUntil, item.ID); err != nil {
+		return OutboxItem{}, err
 	}
+	item.Attempts++
+	item.ClaimedBy = workerID
+	item.ClaimUntil = claimUntil
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return OutboxItem{}, err
 	}
-	return items, nil
+	return item, nil
 }
 
 // MarkDelivered flags an outbox item as delivered. It verifies the claim token
@@ -106,10 +101,11 @@ func MarkOutboxDeliveredByEvent(ctx context.Context, db *sql.DB, eventID string)
 
 // MarkFailed records a delivery error for later retry. It verifies the claim
 // token so a stale worker cannot mark a reassigned item as failed.
-func MarkFailed(ctx context.Context, db *sql.DB, id int64, workerID, msg string) error {
+func MarkFailed(ctx context.Context, db *sql.DB, id int64, workerID, msg string, attempt int) error {
+	delay := Backoff(attempt)
 	res, err := db.ExecContext(ctx,
 		`UPDATE outbox SET last_error = ?, claimed_by = '', claim_until = 0, next_attempt_at = ? WHERE id = ? AND claimed_by = ?`,
-		msg, time.Now().Unix()+int64(Backoff(1).Seconds()), id, workerID)
+		msg, time.Now().Unix()+int64(delay.Seconds()), id, workerID)
 	if err != nil {
 		return err
 	}
@@ -208,38 +204,40 @@ func (w *DeliveryWorker) Stop() {
 }
 
 func (w *DeliveryWorker) processPending(ctx context.Context) {
-	items, err := ClaimOutbox(ctx, w.db, 50, w.workerID)
+	item, err := ClaimOutbox(ctx, w.db, w.workerID)
 	if err != nil {
 		w.logger.Error("claim outbox", "error", err)
 		return
 	}
-	for _, item := range items {
-		if ctx.Err() != nil {
-			return
+	if item.ID == 0 {
+		// No items available
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	event, err := GetEvent(ctx, w.db, item.EventID)
+	if err != nil {
+		w.logger.Error("get event for delivery", "event_id", item.EventID, "error", err)
+		return
+	}
+	if event == nil {
+		w.logger.Error("event not found for delivery", "event_id", item.EventID)
+		if err := MarkFailed(ctx, w.db, item.ID, w.workerID, "event not found", item.Attempts); err != nil {
+			w.logger.Error("mark failed", "error", err)
 		}
-		event, err := GetEvent(ctx, w.db, item.EventID)
-		if err != nil {
-			w.logger.Error("get event for delivery", "event_id", item.EventID, "error", err)
-			continue
+		return
+	}
+	sendErr := w.sender(ctx, ToNotifierEvent(*event))
+	if sendErr != nil {
+		w.logger.Warn("delivery failed", "event_id", item.EventID, "attempt", item.Attempts+1, "error", sendErr)
+		if err := MarkFailed(ctx, w.db, item.ID, w.workerID, sendErr.Error(), item.Attempts); err != nil {
+			w.logger.Error("mark failed", "error", err)
 		}
-		if event == nil {
-			w.logger.Error("event not found for delivery", "event_id", item.EventID)
-			if err := MarkFailed(ctx, w.db, item.ID, w.workerID, "event not found"); err != nil {
-				w.logger.Error("mark failed", "error", err)
-			}
-			continue
-		}
-		sendErr := w.sender(ctx, ToNotifierEvent(*event))
-		if sendErr != nil {
-			w.logger.Warn("delivery failed", "event_id", item.EventID, "attempt", item.Attempts+1, "error", sendErr)
-			if err := MarkFailed(ctx, w.db, item.ID, w.workerID, sendErr.Error()); err != nil {
-				w.logger.Error("mark failed", "error", err)
-			}
-			continue
-		}
-		if err := MarkDelivered(ctx, w.db, item.ID, w.workerID); err != nil {
-			w.logger.Error("mark delivered", "error", err)
-		}
+		return
+	}
+	if err := MarkDelivered(ctx, w.db, item.ID, w.workerID); err != nil {
+		w.logger.Error("mark delivered", "error", err)
 	}
 }
 
