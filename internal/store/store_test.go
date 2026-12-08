@@ -108,7 +108,7 @@ func TestOutboxLifecycle(t *testing.T) {
 	if item.Attempts != 1 {
 		t.Fatalf("expected attempt increment, got %d", item.Attempts)
 	}
-	if err := MarkDelivered(ctx, db, item.ID, "test-worker"); err != nil {
+	if err := MarkDelivered(ctx, db, item.ID, item.ClaimedBy); err != nil {
 		t.Fatal(err)
 	}
 	pending, _ := PendingCount(ctx, db)
@@ -166,6 +166,12 @@ func TestPrune(t *testing.T) {
 func TestBackoff(t *testing.T) {
 	if Backoff(1) != 2*time.Second {
 		t.Fatal("unexpected base backoff")
+	}
+	if Backoff(2) != 4*time.Second {
+		t.Fatal("unexpected second retry backoff")
+	}
+	if Backoff(3) != 8*time.Second {
+		t.Fatal("unexpected third retry backoff")
 	}
 	if Backoff(100) != 5*time.Minute {
 		t.Fatal("backoff should cap")

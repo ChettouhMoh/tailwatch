@@ -3,12 +3,19 @@ package notifier
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/events"
 )
+
+var ErrNoSenderConfigured = errors.New("no notification sender configured")
+
+type noRemoteSender struct{}
+
+func (noRemoteSender) Send(context.Context, events.Event) error { return nil }
 
 // Sender acknowledges an event when the channel has accepted it. Returning an
 // error leaves the original event pending for retry.
@@ -38,7 +45,7 @@ func (o *Output) Send(ctx context.Context, event events.Event) error {
 func Remote(cfg config.NotificationConfig) (Sender, error) {
 	switch cfg.Provider {
 	case "", "stdout":
-		return nil, nil
+		return noRemoteSender{}, nil
 	case "webhook":
 		return webhook{url: cfg.WebhookURL, client: newHTTPClient()}, nil
 	case "telegram":

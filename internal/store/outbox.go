@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"log/slog"
-	"math/rand"
+	"sync"
 	"time"
 
 	"tailwatch/internal/events"
@@ -26,8 +28,13 @@ type OutboxItem struct {
 // ready for retry, oldest first. It reserves it for the given worker ID.
 // Returns claimed item with its attempt count incremented.
 func ClaimOutbox(ctx context.Context, db *sql.DB, workerID string) (OutboxItem, error) {
+	_ = workerID
 	now := time.Now().Unix()
 	claimUntil := now + 300 // 5 minutes claim duration
+	claimToken, err := newClaimToken()
+	if err != nil {
+		return OutboxItem{}, err
+	}
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -63,11 +70,11 @@ func ClaimOutbox(ctx context.Context, db *sql.DB, workerID string) (OutboxItem, 
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE outbox SET attempts = attempts + 1, claimed_by = ?, claim_until = ? WHERE id = ?`,
-		workerID, claimUntil, item.ID); err != nil {
+		claimToken, claimUntil, item.ID); err != nil {
 		return OutboxItem{}, err
 	}
 	item.Attempts++
-	item.ClaimedBy = workerID
+	item.ClaimedBy = claimToken
 	item.ClaimUntil = claimUntil
 	if err := tx.Commit(); err != nil {
 		return OutboxItem{}, err
@@ -79,7 +86,31 @@ func ClaimOutbox(ctx context.Context, db *sql.DB, workerID string) (OutboxItem, 
 // so a stale worker cannot acknowledge an item another worker has reclaimed.
 func MarkDelivered(ctx context.Context, db *sql.DB, id int64, workerID string) error {
 	res, err := db.ExecContext(ctx,
-		`UPDATE outbox SET delivered = 1, last_error = '', claimed_by = '', claim_until = 0 WHERE id = ? AND claimed_by = ?`, id, workerID)
+		`UPDATE outbox SET delivered = 1, last_error = '', claimed_by = '', claim_until = 0, next_attempt_at = 0 WHERE id = ? AND claimed_by = ?`, id, workerID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("outbox item not found or claimed by another worker")
+	}
+	return nil
+}
+
+func newClaimToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:]), nil
+}
+
+// ReleaseClaim removes a claim without acknowledging or failing the item.
+// It is used when processing is interrupted before delivery.
+func ReleaseClaim(ctx context.Context, db *sql.DB, id int64, claimToken string) error {
+	res, err := db.ExecContext(ctx,
+		`UPDATE outbox SET claimed_by = '', claim_until = 0 WHERE id = ? AND claimed_by = ?`,
+		id, claimToken)
 	if err != nil {
 		return err
 	}
@@ -95,7 +126,7 @@ func MarkDelivered(ctx context.Context, db *sql.DB, id int64, workerID string) e
 // outbox to reflect that the event was sent.
 func MarkOutboxDeliveredByEvent(ctx context.Context, db *sql.DB, eventID string) error {
 	_, err := db.ExecContext(ctx,
-		`UPDATE outbox SET delivered = 1, last_error = '', claimed_by = '', claim_until = 0 WHERE event_id = ?`, eventID)
+		`UPDATE outbox SET delivered = 1, last_error = '', claimed_by = '', claim_until = 0, next_attempt_at = 0 WHERE event_id = ?`, eventID)
 	return err
 }
 
@@ -159,31 +190,25 @@ type DeliveryWorker struct {
 	logger       *slog.Logger
 	pollInterval time.Duration
 	stopCh       chan struct{}
+	stopOnce     sync.Once
 	workerID     string
 }
 
 func NewDeliveryWorker(db *sql.DB, sender func(context.Context, events.Event) error, logger *slog.Logger) *DeliveryWorker {
+	workerID, _ := newClaimToken()
 	return &DeliveryWorker{
 		db:           db,
 		sender:       sender,
 		logger:       logger,
 		pollInterval: 10 * time.Second,
 		stopCh:       make(chan struct{}),
-		workerID:     "worker-" + randString(8),
+		workerID:     "worker-" + workerID,
 	}
-}
-
-func randString(n int) string {
-	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = letters[rand.Intn(len(letters))]
-	}
-	return string(b)
 }
 
 func (w *DeliveryWorker) Start(ctx context.Context) {
 	go func() {
+		w.processPending(ctx)
 		ticker := time.NewTicker(w.pollInterval)
 		defer ticker.Stop()
 		for {
@@ -200,44 +225,70 @@ func (w *DeliveryWorker) Start(ctx context.Context) {
 }
 
 func (w *DeliveryWorker) Stop() {
-	close(w.stopCh)
+	w.stopOnce.Do(func() { close(w.stopCh) })
 }
 
 func (w *DeliveryWorker) processPending(ctx context.Context) {
-	item, err := ClaimOutbox(ctx, w.db, w.workerID)
-	if err != nil {
-		w.logger.Error("claim outbox", "error", err)
-		return
+	for ctx.Err() == nil {
+		item, err := ClaimOutbox(ctx, w.db, w.workerID)
+		if err != nil {
+			w.logger.Error("claim outbox", "error", err)
+			return
+		}
+		if item.ID == 0 {
+			return
+		}
+		if ctx.Err() != nil {
+			w.releaseClaim(item)
+			return
+		}
+
+		event, err := GetEvent(ctx, w.db, item.EventID)
+		if err != nil {
+			w.logger.Error("get event for delivery", "event_id", item.EventID, "error", err)
+			w.markClaimFailure(ctx, item, "event lookup failed")
+			continue
+		}
+		if event == nil {
+			w.logger.Error("event not found for delivery", "event_id", item.EventID)
+			w.markClaimFailure(ctx, item, "event not found")
+			continue
+		}
+
+		sendErr := w.sender(ctx, ToNotifierEvent(*event))
+		if sendErr != nil {
+			w.logger.Warn("delivery failed", "event_id", item.EventID, "attempt", item.Attempts, "error", sendErr)
+			w.markClaimFailure(ctx, item, sendErr.Error())
+			continue
+		}
+		if err := MarkDelivered(ctx, w.db, item.ID, item.ClaimedBy); err != nil {
+			w.logger.Error("mark delivered", "event_id", item.EventID, "error", err)
+			// A successful send remains at least-once eligible under the lease.
+		}
 	}
-	if item.ID == 0 {
-		// No items available
-		return
-	}
+}
+
+func (w *DeliveryWorker) cleanupContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 5*time.Second)
+}
+
+func (w *DeliveryWorker) markClaimFailure(ctx context.Context, item OutboxItem, msg string) {
+	cleanupCtx := ctx
+	cancel := func() {}
 	if ctx.Err() != nil {
-		return
+		cleanupCtx, cancel = w.cleanupContext()
 	}
-	event, err := GetEvent(ctx, w.db, item.EventID)
-	if err != nil {
-		w.logger.Error("get event for delivery", "event_id", item.EventID, "error", err)
-		return
+	defer cancel()
+	if err := MarkFailed(cleanupCtx, w.db, item.ID, item.ClaimedBy, msg, item.Attempts); err != nil {
+		w.logger.Error("mark delivery failed", "event_id", item.EventID, "error", err)
 	}
-	if event == nil {
-		w.logger.Error("event not found for delivery", "event_id", item.EventID)
-		if err := MarkFailed(ctx, w.db, item.ID, w.workerID, "event not found", item.Attempts); err != nil {
-			w.logger.Error("mark failed", "error", err)
-		}
-		return
-	}
-	sendErr := w.sender(ctx, ToNotifierEvent(*event))
-	if sendErr != nil {
-		w.logger.Warn("delivery failed", "event_id", item.EventID, "attempt", item.Attempts+1, "error", sendErr)
-		if err := MarkFailed(ctx, w.db, item.ID, w.workerID, sendErr.Error(), item.Attempts); err != nil {
-			w.logger.Error("mark failed", "error", err)
-		}
-		return
-	}
-	if err := MarkDelivered(ctx, w.db, item.ID, w.workerID); err != nil {
-		w.logger.Error("mark delivered", "error", err)
+}
+
+func (w *DeliveryWorker) releaseClaim(item OutboxItem) {
+	cleanupCtx, cancel := w.cleanupContext()
+	defer cancel()
+	if err := ReleaseClaim(cleanupCtx, w.db, item.ID, item.ClaimedBy); err != nil {
+		w.logger.Error("release outbox claim", "event_id", item.EventID, "error", err)
 	}
 }
 
