@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"net/netip"
 	"path/filepath"
 	"testing"
 	"time"
@@ -175,5 +176,70 @@ func TestBackoff(t *testing.T) {
 	}
 	if Backoff(100) != 5*time.Minute {
 		t.Fatal("backoff should cap")
+	}
+}
+
+func TestTrustConfigSeedAndPersist(t *testing.T) {
+	ctx, db := newTestDB(t)
+	fallback := TrustConfig{
+		TrustedUsers:     []string{"json-user"},
+		TrustedDeviceIDs: []string{"json-device"},
+		TrustedIPs:       []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+	}
+	loaded, err := LoadTrustConfig(ctx, db, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.TrustedUsers) != 1 || loaded.TrustedUsers[0] != "json-user" {
+		t.Fatalf("seeded users=%v", loaded.TrustedUsers)
+	}
+
+	savedIPs := []netip.Addr{netip.MustParseAddr("100.64.0.2")}
+	if err := PutTrustConfig(ctx, db, []string{"saved-user"}, []string{"saved-device"}, savedIPs); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadTrustConfig(ctx, db, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.TrustedUsers) != 1 || loaded.TrustedUsers[0] != "saved-user" ||
+		len(loaded.TrustedDeviceIDs) != 1 || loaded.TrustedDeviceIDs[0] != "saved-device" ||
+		len(loaded.TrustedIPs) != 1 || loaded.TrustedIPs[0] != savedIPs[0] {
+		t.Fatalf("persisted trust=%+v", loaded)
+	}
+}
+
+func TestTrustConfigExistingIndividualKeys(t *testing.T) {
+	ctx, db := newTestDB(t)
+	if err := PutSetting(ctx, db, "trusted_users", `["alice"]`); err != nil {
+		t.Fatal(err)
+	}
+	if err := PutSetting(ctx, db, "trusted_device_ids", `["n-device"]`); err != nil {
+		t.Fatal(err)
+	}
+	if err := PutSetting(ctx, db, "trusted_ips", `["100.64.0.3"]`); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadTrustConfig(ctx, db, TrustConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.TrustedUsers) != 1 || loaded.TrustedUsers[0] != "alice" ||
+		len(loaded.TrustedDeviceIDs) != 1 || loaded.TrustedDeviceIDs[0] != "n-device" ||
+		len(loaded.TrustedIPs) != 1 || loaded.TrustedIPs[0].String() != "100.64.0.3" {
+		t.Fatalf("migrated trust=%+v", loaded)
+	}
+	if _, ok, err := GetTrustConfig(ctx, db); err != nil || !ok {
+		t.Fatalf("combined trust not seeded: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestInvalidPersistedTrustConfig(t *testing.T) {
+	ctx, db := newTestDB(t)
+	if err := PutSetting(ctx, db, "trusted_config", `{"trusted_users":[],"trusted_device_ids":[],"trusted_ips":["bad-ip"]}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTrustConfig(ctx, db, TrustConfig{}); err == nil {
+		t.Fatal("invalid persisted trust unexpectedly accepted")
 	}
 }

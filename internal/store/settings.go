@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
+	"strings"
 )
 
 // GetSetting returns a stored setting value and whether it was present.
@@ -54,7 +56,7 @@ func PutTrustedUsers(ctx context.Context, db *sql.DB, users []string) error {
 	if err != nil {
 		return err
 	}
-	return PutSetting(context.Background(), db, "trusted_users", string(data))
+	return PutSetting(ctx, db, "trusted_users", string(data))
 }
 
 // GetTrustedDeviceIDs returns the list of trusted device IDs.
@@ -76,7 +78,7 @@ func PutTrustedDeviceIDs(ctx context.Context, db *sql.DB, ids []string) error {
 	if err != nil {
 		return err
 	}
-	return PutSetting(context.Background(), db, "trusted_device_ids", string(data))
+	return PutSetting(ctx, db, "trusted_device_ids", string(data))
 }
 
 // GetTrustedIPs returns the list of trusted IP addresses.
@@ -91,9 +93,11 @@ func GetTrustedIPs(ctx context.Context, db *sql.DB) ([]netip.Addr, error) {
 	}
 	var ips []netip.Addr
 	for _, s := range ipsStr {
-		if ip, err := netip.ParseAddr(s); err == nil {
-			ips = append(ips, ip.Unmap())
+		ip, err := netip.ParseAddr(strings.TrimSpace(s))
+		if err != nil {
+			return nil, fmt.Errorf("invalid persisted trusted IP %q", s)
 		}
+		ips = append(ips, ip.Unmap())
 	}
 	return ips, nil
 }
@@ -108,7 +112,155 @@ func PutTrustedIPs(ctx context.Context, db *sql.DB, ips []netip.Addr) error {
 	if err != nil {
 		return err
 	}
-	return PutSetting(context.Background(), db, "trusted_ips", string(data))
+	return PutSetting(ctx, db, "trusted_ips", string(data))
+}
+
+type TrustConfig struct {
+	TrustedUsers     []string     `json:"trusted_users"`
+	TrustedDeviceIDs []string     `json:"trusted_device_ids"`
+	TrustedIPs       []netip.Addr `json:"trusted_ips"`
+}
+
+func validateStoredTrust(users, ids []string, ips []netip.Addr) error {
+	for _, value := range users {
+		if value == "" || strings.TrimSpace(value) != value {
+			return fmt.Errorf("invalid persisted trusted_users entry")
+		}
+	}
+	for _, value := range ids {
+		if value == "" || strings.TrimSpace(value) != value {
+			return fmt.Errorf("invalid persisted trusted_device_ids entry")
+		}
+	}
+	for _, ip := range ips {
+		if !ip.IsValid() || ip.Zone() != "" {
+			return fmt.Errorf("invalid persisted trusted IP")
+		}
+	}
+	return nil
+}
+
+// GetTrustConfig reads the authoritative persisted trust snapshot.
+func GetTrustConfig(ctx context.Context, db *sql.DB) (TrustConfig, bool, error) {
+	raw, ok, err := GetSetting(ctx, db, "trusted_config")
+	if err != nil {
+		return TrustConfig{}, false, err
+	}
+	if !ok {
+		return TrustConfig{}, false, nil
+	}
+	var trust TrustConfig
+	if err := json.Unmarshal([]byte(raw), &trust); err != nil {
+		return TrustConfig{}, false, fmt.Errorf("invalid persisted trust configuration: %w", err)
+	}
+	for i := range trust.TrustedIPs {
+		trust.TrustedIPs[i] = trust.TrustedIPs[i].Unmap()
+	}
+	if err := validateStoredTrust(trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs); err != nil {
+		return TrustConfig{}, false, err
+	}
+	return trust, true, nil
+}
+
+// PutTrustConfig atomically persists the complete trust snapshot and compatibility keys.
+func PutTrustConfig(ctx context.Context, db *sql.DB, users, ids []string, ips []netip.Addr) error {
+	users = append([]string(nil), users...)
+	ids = append([]string(nil), ids...)
+	ips = append([]netip.Addr(nil), ips...)
+	for i := range ips {
+		ips[i] = ips[i].Unmap()
+	}
+	if err := validateStoredTrust(users, ids, ips); err != nil {
+		return err
+	}
+
+	trust := TrustConfig{TrustedUsers: users, TrustedDeviceIDs: ids, TrustedIPs: ips}
+	combined, err := json.Marshal(trust)
+	if err != nil {
+		return err
+	}
+	usersJSON, _ := json.Marshal(users)
+	idsJSON, _ := json.Marshal(ids)
+	ipsStr := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		ipsStr = append(ipsStr, ip.String())
+	}
+	ipsJSON, _ := json.Marshal(ipsStr)
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for key, value := range map[string]string{
+		"trusted_config":     string(combined),
+		"trusted_users":      string(usersJSON),
+		"trusted_device_ids": string(idsJSON),
+		"trusted_ips":        string(ipsJSON),
+	} {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO settings (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// LoadTrustConfig seeds JSON trust values once, migrates existing individual
+// settings when present, and otherwise makes persisted data authoritative.
+func LoadTrustConfig(ctx context.Context, db *sql.DB, fallback TrustConfig) (TrustConfig, error) {
+	trust, ok, err := GetTrustConfig(ctx, db)
+	if err != nil {
+		return TrustConfig{}, err
+	}
+	if ok {
+		return trust, nil
+	}
+
+	trust = TrustConfig{
+		TrustedUsers:     append([]string(nil), fallback.TrustedUsers...),
+		TrustedDeviceIDs: append([]string(nil), fallback.TrustedDeviceIDs...),
+		TrustedIPs:       append([]netip.Addr(nil), fallback.TrustedIPs...),
+	}
+
+	if raw, present, err := GetSetting(ctx, db, "trusted_users"); err != nil {
+		return TrustConfig{}, err
+	} else if present {
+		if err := json.Unmarshal([]byte(raw), &trust.TrustedUsers); err != nil {
+			return TrustConfig{}, fmt.Errorf("invalid persisted trusted_users: %w", err)
+		}
+	}
+	if raw, present, err := GetSetting(ctx, db, "trusted_device_ids"); err != nil {
+		return TrustConfig{}, err
+	} else if present {
+		if err := json.Unmarshal([]byte(raw), &trust.TrustedDeviceIDs); err != nil {
+			return TrustConfig{}, fmt.Errorf("invalid persisted trusted_device_ids: %w", err)
+		}
+	}
+	if raw, present, err := GetSetting(ctx, db, "trusted_ips"); err != nil {
+		return TrustConfig{}, err
+	} else if present {
+		var stringsIP []string
+		if err := json.Unmarshal([]byte(raw), &stringsIP); err != nil {
+			return TrustConfig{}, fmt.Errorf("invalid persisted trusted_ips: %w", err)
+		}
+		trust.TrustedIPs = trust.TrustedIPs[:0]
+		for _, value := range stringsIP {
+			ip, err := netip.ParseAddr(strings.TrimSpace(value))
+			if err != nil {
+				return TrustConfig{}, fmt.Errorf("invalid persisted trusted IP %q", value)
+			}
+			trust.TrustedIPs = append(trust.TrustedIPs, ip.Unmap())
+		}
+	}
+	if err := validateStoredTrust(trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs); err != nil {
+		return TrustConfig{}, err
+	}
+	if err := PutTrustConfig(ctx, db, trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs); err != nil {
+		return TrustConfig{}, err
+	}
+	return trust, nil
 }
 
 // GetCheckpoint returns the opaque checkpoint blob for a named source kind.

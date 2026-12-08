@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 
 	"tailwatch/internal/config"
@@ -36,12 +37,40 @@ func TestClassify(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Classify(cfg, events.Session{SourceIP: netip.MustParseAddr(tc.ip), TailscaleUserIdentity: tc.user}, tc.device)
 			severity := events.SeverityCritical
-			if tc.want == events.Trusted {
+			if tc.want == events.TrustClassification(events.Trusted) {
 				severity = events.SeverityNormal
 			}
 			if got.TrustClassification != tc.want || got.Severity != severity || got.Reason == "" {
 				t.Fatalf("got %+v; want %s (%s)", got, tc.want, severity)
 			}
 		})
+	}
+}
+
+func TestClassifyConcurrentTrustUpdates(t *testing.T) {
+	cfg := &config.Config{}
+	session := events.Session{SourceIP: netip.MustParseAddr("100.70.1.1")}
+	device := &tailscale.Device{ID: "n-known", LoginName: "owner"}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			cfg.UpdateTrust([]string{"owner"}, []string{"n-known"}, []netip.Addr{netip.MustParseAddr("100.70.1.1")})
+		}()
+		go func() {
+			defer wg.Done()
+			trust := cfg.TrustSnapshot()
+			_ = Classify(cfg, session, device)
+			_ = trust.TrustedUsers
+		}()
+	}
+	wg.Wait()
+
+	cfg.UpdateTrust([]string{"owner"}, []string{"n-known"}, []netip.Addr{netip.MustParseAddr("100.70.1.1")})
+	got := Classify(cfg, session, nil)
+	if got.TrustClassification != events.Trusted {
+		t.Fatalf("updated trust classification=%s", got.TrustClassification)
 	}
 }

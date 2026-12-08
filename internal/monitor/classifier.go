@@ -16,16 +16,17 @@ var (
 
 func Classify(cfg *config.Config, session events.Session, device *tailscale.Device) events.Decision {
 	ip := session.SourceIP.Unmap()
+	trust := cfg.TrustSnapshot()
 	switch {
 	case !ip.IsValid():
 		return decision(events.Unknown, "Session was granted but the journal record contains no source IP")
 	case session.SSHServer != events.OpenSSH && device != nil && device.LoginName != "" && device.LoginName != session.TailscaleUserIdentity:
 		return decision(events.Unknown, "Current device identity differs from the user in the session log")
-	case slices.Contains(cfg.TrustedIPs, ip):
+	case slices.Contains(trust.TrustedIPs, ip):
 		return decision(events.Trusted, "Source IP is allowlisted")
-	case device != nil && slices.Contains(cfg.TrustedDeviceIDs, device.ID):
+	case device != nil && slices.Contains(trust.TrustedDeviceIDs, device.ID):
 		return decision(events.Trusted, "Device ID is allowlisted")
-	case device != nil && !device.Tagged && slices.Contains(cfg.TrustedUsers, device.LoginName):
+	case device != nil && !device.Tagged && slices.Contains(trust.TrustedUsers, device.LoginName):
 		return decision(events.Trusted, "Tailscale user is allowlisted")
 	case device != nil:
 		return decision(events.UnrecognizedTailnet, "Resolved device and user have no matching allowlist entry")

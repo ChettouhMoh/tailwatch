@@ -181,10 +181,11 @@ type trustConfig struct {
 
 func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		trust := s.cfg.TrustSnapshot()
 		writeJSON(w, http.StatusOK, trustConfig{
-			TrustedUsers:     s.cfg.TrustedUsers,
-			TrustedDeviceIDs: s.cfg.TrustedDeviceIDs,
-			TrustedIPs:       ipStrings(s.cfg.TrustedIPs),
+			TrustedUsers:     trust.TrustedUsers,
+			TrustedDeviceIDs: trust.TrustedDeviceIDs,
+			TrustedIPs:       ipStrings(trust.TrustedIPs),
 		})
 		return
 	}
@@ -197,9 +198,16 @@ func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.cfg.TrustedUsers = in.TrustedUsers
-	s.cfg.TrustedDeviceIDs = in.TrustedDeviceIDs
-	s.cfg.TrustedIPs = parseIPs(in.TrustedIPs)
+	ips := parseIPs(in.TrustedIPs)
+	if len(ips) != len(in.TrustedIPs) {
+		writeError(w, http.StatusBadRequest, "invalid trusted IP")
+		return
+	}
+	if err := store.PutTrustConfig(r.Context(), s.db, in.TrustedUsers, in.TrustedDeviceIDs, ips); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to persist trust configuration")
+		return
+	}
+	s.cfg.UpdateTrust(in.TrustedUsers, in.TrustedDeviceIDs, ips)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 

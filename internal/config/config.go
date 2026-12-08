@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,6 +82,31 @@ type Config struct {
 	Notification     NotificationConfig `json:"notification"`
 	Monitor          MonitorConfig      `json:"monitor"`
 	Dashboard        DashboardConfig    `json:"dashboard"`
+	trustMu          sync.RWMutex
+}
+
+type TrustSnapshot struct {
+	TrustedUsers     []string
+	TrustedDeviceIDs []string
+	TrustedIPs       []netip.Addr
+}
+
+func (c *Config) TrustSnapshot() TrustSnapshot {
+	c.trustMu.RLock()
+	defer c.trustMu.RUnlock()
+	return TrustSnapshot{
+		TrustedUsers:     append([]string(nil), c.TrustedUsers...),
+		TrustedDeviceIDs: append([]string(nil), c.TrustedDeviceIDs...),
+		TrustedIPs:       append([]netip.Addr(nil), c.TrustedIPs...),
+	}
+}
+
+func (c *Config) UpdateTrust(users []string, deviceIDs []string, ips []netip.Addr) {
+	c.trustMu.Lock()
+	c.TrustedUsers = append([]string(nil), users...)
+	c.TrustedDeviceIDs = append([]string(nil), deviceIDs...)
+	c.TrustedIPs = append([]netip.Addr(nil), ips...)
+	c.trustMu.Unlock()
 }
 
 func Load(path string) (*Config, error) {

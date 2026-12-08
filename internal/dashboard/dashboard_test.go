@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -193,4 +194,80 @@ func csrfFromJar(j *cookieJar) string {
 		}
 	}
 	return ""
+}
+
+func TestDashboardTrustPersistsAndUpdatesSnapshot(t *testing.T) {
+	s, db := newServer(t)
+	jar := &cookieJar{}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	jar.base = srv.URL
+	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if _, err := client.PostForm(srv.URL+"/login", url.Values{"username": {"admin"}, "password": {"correct horse battery"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest("POST", srv.URL+"/api/trust",
+		strings.NewReader(`{"trusted_users":["alice"],"trusted_device_ids":["n-device"],"trusted_ips":["100.64.0.10"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", csrfFromJar(jar))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("trust POST status=%d", resp.StatusCode)
+	}
+
+	trust, err := store.LoadTrustConfig(context.Background(), db, store.TrustConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trust.TrustedUsers) != 1 || trust.TrustedUsers[0] != "alice" ||
+		len(trust.TrustedDeviceIDs) != 1 || trust.TrustedDeviceIDs[0] != "n-device" ||
+		len(trust.TrustedIPs) != 1 || trust.TrustedIPs[0] != netip.MustParseAddr("100.64.0.10") {
+		t.Fatalf("saved trust=%+v", trust)
+	}
+	snapshot := s.cfg.TrustSnapshot()
+	if len(snapshot.TrustedUsers) != 1 || snapshot.TrustedUsers[0] != "alice" {
+		t.Fatalf("active trust=%+v", snapshot)
+	}
+
+	req, _ = http.NewRequest("POST", srv.URL+"/api/trust",
+		strings.NewReader(`{"trusted_users":["alice"],"trusted_device_ids":["n-device"],"trusted_ips":["bad-ip"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", csrfFromJar(jar))
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid IP status=%d", resp.StatusCode)
+	}
+	snapshot = s.cfg.TrustSnapshot()
+	if len(snapshot.TrustedIPs) != 1 || snapshot.TrustedIPs[0].String() != "100.64.0.10" {
+		t.Fatalf("invalid POST changed trust=%+v", snapshot)
+	}
+}
+
+func TestDashboardTrustPersistenceFailurePreservesSnapshot(t *testing.T) {
+	s, _ := newServer(t)
+	s.cfg.UpdateTrust([]string{"before"}, []string{"n-before"}, []netip.Addr{netip.MustParseAddr("100.64.0.1")})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", "/api/trust",
+		strings.NewReader(`{"trusted_users":["after"],"trusted_device_ids":["n-after"],"trusted_ips":["100.64.0.2"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.apiTrust(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("persistence failure status=%d", rec.Code)
+	}
+	snapshot := s.cfg.TrustSnapshot()
+	if len(snapshot.TrustedUsers) != 1 || snapshot.TrustedUsers[0] != "before" ||
+		len(snapshot.TrustedIPs) != 1 || snapshot.TrustedIPs[0].String() != "100.64.0.1" {
+		t.Fatalf("persistence failure changed trust=%+v", snapshot)
+	}
 }

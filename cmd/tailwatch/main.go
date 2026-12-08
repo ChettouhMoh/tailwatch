@@ -185,6 +185,16 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		return fmt.Errorf("master key: %w", err)
 	}
 
+	trust, err := store.LoadTrustConfig(ctx, db, store.TrustConfig{
+		TrustedUsers:     cfg.TrustedUsers,
+		TrustedDeviceIDs: cfg.TrustedDeviceIDs,
+		TrustedIPs:       cfg.TrustedIPs,
+	})
+	if err != nil {
+		return fmt.Errorf("load trust configuration: %w", err)
+	}
+	cfg.UpdateTrust(trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs)
+
 	maybeMigrateNotification(ctx, db, master, cfg)
 
 	// Create shared SenderManager for both DeliveryWorker and Dashboard
