@@ -1,8 +1,39 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><div class="layout">{{template "nav" .}}<main>
-<h1>Monitoring</h1>
-<div class="card"><div id="health_box" class="muted">Loading…</div></div>
-<p class="muted">This page reports collector status only. It never changes SSH, Tailscale, ACL or firewall settings.</p>
-</main></div><script src="/static/app.js"></script>
-<script>document.addEventListener('DOMContentLoaded',loadOverview)</script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · Tailwatch</title>
+  <link rel="icon" href="/logo/tailwatch-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "nav" .}}
+    <main class="main-content">
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">Collector diagnostics</p>
+          <h1>Monitoring</h1>
+          <p class="page-description">Read-only source availability and collector health.</p>
+        </div>
+      </header>
+      <section class="panel">
+        <div class="panel__header">
+          <div>
+            <p class="eyebrow">Runtime status</p>
+            <h2>Collector sources</h2>
+          </div>
+        </div>
+        <div id="health_box" class="loading-state"><span class="spinner"></span>Loading monitoring status…</div>
+      </section>
+      <aside class="notice notice--muted">
+        This page reports collector status only. It never changes SSH, Tailscale, ACL or firewall settings.
+      </aside>
+    </main>
+  </div>
+  <div class="toast-region" id="toast_region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+  <script>document.addEventListener('DOMContentLoaded',loadOverview)</script>
+</body>
+</html>

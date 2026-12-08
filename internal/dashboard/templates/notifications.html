@@ -1,14 +1,69 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><div class="layout">{{template "nav" .}}<main>
-<h1>Notifications</h1>
-<div class="card"><p id="notif_status" class="muted">Loading…</p>
-<div class="row"><label>Provider<select id="np_provider"><option value="stdout">stdout</option><option value="webhook">Webhook</option><option value="telegram">Telegram</option><option value="whatsapp">WhatsApp</option></select></label></div>
-<div class="row"><label class="muted">Webhook URL<input id="np_webhook" placeholder="https://…"></label></div>
-<div class="row"><label class="muted">Telegram chat ID<input id="np_chatid"></label></div>
-<div class="row"><label class="muted">Bot token / access token<input id="np_credential" type="password" autocomplete="off"></label></div>
-<div class="row"><label class="muted">WhatsApp phone_number_id<input id="np_wa_phone"></label><label class="muted">recipient<input id="np_wa_to"></label></div>
-<div class="row"><label class="muted">template<input id="np_wa_tpl"></label><label class="muted">language<input id="np_wa_lang" value="en_US"></label><label class="muted">api_version<input id="np_wa_ver" value="v23.0"></label></div>
-<div class="row"><button onclick="saveNotification()">Save</button><button class="secondary" onclick="testNotification()">Send test</button></div>
-</div>
-</main></div><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · Tailwatch</title>
+  <link rel="icon" href="/logo/tailwatch-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "nav" .}}
+    <main class="main-content">
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">Delivery</p>
+          <h1>Notifications</h1>
+          <p class="page-description">Configure where accepted SSH login events are sent.</p>
+        </div>
+      </header>
+
+      <section class="panel form-panel">
+        <div class="panel__header">
+          <div><p class="eyebrow">Remote channel</p><h2>Notification provider</h2></div>
+          <span class="status-pill status-pill--neutral" id="notif_status">Loading…</span>
+        </div>
+        <div class="form-grid form-grid--notifications">
+          <label class="field">Provider
+            <select id="np_provider"><option value="stdout">stdout</option><option value="webhook">Webhook</option><option value="telegram">Telegram</option><option value="whatsapp">WhatsApp</option></select>
+          </label>
+          <label class="field">Webhook URL
+            <input id="np_webhook" placeholder="https://example.com/tailwatch">
+          </label>
+          <label class="field">Telegram chat ID
+            <input id="np_chatid" placeholder="-1000000000000">
+          </label>
+          <label class="field">Bot token / access token
+            <input id="np_credential" type="password" autocomplete="off" placeholder="Stored securely">
+          </label>
+          <label class="field">WhatsApp phone number ID
+            <input id="np_wa_phone" placeholder="Phone number ID">
+          </label>
+          <label class="field">Recipient
+            <input id="np_wa_to" placeholder="+15550000000">
+          </label>
+          <label class="field">Template
+            <input id="np_wa_tpl" placeholder="vps_login">
+          </label>
+          <label class="field">Language
+            <input id="np_wa_lang" value="en_US">
+          </label>
+          <label class="field">API version
+            <input id="np_wa_ver" value="v23.0">
+          </label>
+        </div>
+        <div class="panel__footer">
+          <button type="button" class="button button--primary" onclick="saveNotification()">Save configuration</button>
+          <button type="button" class="button button--secondary" onclick="testNotification()">Send test</button>
+        </div>
+      </section>
+      <aside class="notice notice--muted">
+        Credentials are encrypted at rest and are never returned by the dashboard API.
+      </aside>
+    </main>
+  </div>
+  <div class="toast-region" id="toast_region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

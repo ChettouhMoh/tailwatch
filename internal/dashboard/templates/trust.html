@@ -1,12 +1,52 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><div class="layout">{{template "nav" .}}<main>
-<h1>Trust &amp; allowlists</h1>
-<div class="card">
-<label>Trusted Tailscale users (one per line)<textarea id="trust_users" rows="4"></textarea></label>
-<label>Trusted device IDs (one per line)<textarea id="trust_devices" rows="4"></textarea></label>
-<label>Trusted IPs (one per line)<textarea id="trust_ips" rows="4"></textarea></label>
-<div class="row"><button onclick="saveTrust()">Save</button></div>
-<p class="muted">Allowlisted logins still produce an event and notification. Trust classification does not suppress events.</p>
-</div>
-</main></div><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · Tailwatch</title>
+  <link rel="icon" href="/logo/tailwatch-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "nav" .}}
+    <main class="main-content">
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">Classification</p>
+          <h1>Trust &amp; allowlists</h1>
+          <p class="page-description">Configure identities and addresses used to classify observed logins.</p>
+        </div>
+      </header>
+
+      <section class="panel form-panel">
+        <div class="panel__header">
+          <div><p class="eyebrow">Allowlist entries</p><h2>Trusted identities</h2></div>
+        </div>
+        <div class="form-grid">
+          <label class="field">Trusted Tailscale users
+            <textarea id="trust_users" rows="7" placeholder="alice@example.com&#10;bob@example.com"></textarea>
+            <span class="field__hint">One Tailscale login per line</span>
+          </label>
+          <label class="field">Trusted device IDs
+            <textarea id="trust_devices" rows="7" placeholder="n1234567890"></textarea>
+            <span class="field__hint">One Tailscale device ID per line</span>
+          </label>
+          <label class="field">Trusted IP addresses
+            <textarea id="trust_ips" rows="7" placeholder="100.64.0.1"></textarea>
+            <span class="field__hint">One IPv4 or IPv6 address per line</span>
+          </label>
+        </div>
+        <div class="panel__footer">
+          <button type="button" class="button button--primary" onclick="saveTrust()">Save trust configuration</button>
+        </div>
+      </section>
+      <aside class="notice notice--info">
+        Allowlisted logins still produce an event and notification. Trust classification does not suppress events.
+      </aside>
+    </main>
+  </div>
+  <div class="toast-region" id="toast_region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

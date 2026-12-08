@@ -1,11 +1,58 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><div class="layout">{{template "nav" .}}<main>
-<h1>Overview</h1>
-<div class="grid">
-<div class="card"><div class="muted">Successful logins</div><div class="stat" id="stat_total">—</div></div>
-<div class="card"><div class="muted">Pending delivery</div><div class="stat" id="stat_pending">—</div></div>
-<div class="card"><div class="muted">Delivery status</div><div class="stat" id="stat_last" style="font-size:16px">—</div></div>
-</div>
-<div class="card"><h1 style="font-size:16px">Collector health</h1><div id="health_box" class="muted">Loading…</div></div>
-</main></div><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · Tailwatch</title>
+  <link rel="icon" href="/logo/tailwatch-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "nav" .}}
+    <main class="main-content">
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">System summary</p>
+          <h1>Overview</h1>
+          <p class="page-description">Successful authentication activity and collector delivery status.</p>
+        </div>
+        <div class="header-actions">
+          <span class="live-indicator"><span></span>Live monitor</span>
+        </div>
+      </header>
+
+      <section class="metrics-grid" aria-label="Dashboard summary">
+        <article class="metric-card">
+          <div class="metric-card__label"><span class="metric-icon metric-icon--accent"></span>Successful logins</div>
+          <strong class="metric-card__value" id="stat_total">—</strong>
+          <span class="metric-card__caption">Recorded sessions</span>
+        </article>
+        <article class="metric-card">
+          <div class="metric-card__label"><span class="metric-icon metric-icon--info"></span>Pending delivery</div>
+          <strong class="metric-card__value" id="stat_pending">—</strong>
+          <span class="metric-card__caption">Awaiting notification</span>
+        </article>
+        <article class="metric-card">
+          <div class="metric-card__label"><span class="metric-icon metric-icon--success"></span>Delivery status</div>
+          <strong class="metric-card__value metric-card__value--compact" id="stat_last">Checking…</strong>
+          <span class="metric-card__caption" id="stat_last_caption">Remote delivery</span>
+        </article>
+      </section>
+
+      <section class="panel">
+        <div class="panel__header">
+          <div>
+            <p class="eyebrow">Runtime</p>
+            <h2>Collector health</h2>
+          </div>
+          <span class="status-pill status-pill--neutral" id="collector_status">Loading</span>
+        </div>
+        <div id="health_box" class="loading-state"><span class="spinner"></span>Loading collector status…</div>
+      </section>
+    </main>
+  </div>
+  <div class="toast-region" id="toast_region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

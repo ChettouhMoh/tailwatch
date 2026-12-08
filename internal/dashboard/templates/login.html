@@ -1,11 +1,31 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{.Title}} · Tailwatch</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><div class="login">
-<div class="card"><h1>Tailwatch</h1>
-<form method="post" action="/login">
-<label>Username<input name="username" autocomplete="username" autofocus></label>
-<label>Password<input name="password" type="password" autocomplete="current-password"></label>
-<button type="submit">Sign in</button>
-</form>
-<p class="muted">Dashboard administrator only.</p>
-</div></div></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · Tailwatch</title>
+  <link rel="icon" href="/logo/tailwatch-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-body">
+  <main class="login-panel">
+    <img class="login-logo" src="/logo/tailwatch-logo-dark.svg" alt="Tailwatch">
+    <div class="login-card">
+      <div class="login-card__header">
+        <p class="eyebrow">Secure access</p>
+        <h1>Sign in</h1>
+      </div>
+      <form method="post" action="/login" class="form-stack">
+        <label class="field">Username
+          <input name="username" autocomplete="username" autofocus>
+        </label>
+        <label class="field">Password
+          <input name="password" type="password" autocomplete="current-password">
+        </label>
+        <button type="submit" class="button button--primary button--full">Sign in</button>
+      </form>
+      {{if .Version}}<p class="login-version">Tailwatch {{.Version}}</p>{{end}}
+    </div>
+  </main>
+</body>
+</html>
