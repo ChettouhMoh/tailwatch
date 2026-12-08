@@ -49,13 +49,22 @@ type AuditFileReader struct {
 	db     *sql.DB
 	logger *slog.Logger
 
+	lifecycleMu sync.Mutex
+	started     bool
+	stopped     bool
+
 	mu       sync.Mutex
-	started  bool
-	stopped  bool
 	position int64
 	device   uint64
 	inode    uint64
 	cursor   string
+
+	oldStableSize   int64
+	oldStableChecks int
+
+	runtimeMu    sync.Mutex
+	runtimeState string
+	lastError    string
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -86,17 +95,16 @@ func (r *AuditFileReader) Start(ctx context.Context, handle func(Record) error) 
 		return errors.New("audit file handler is required")
 	}
 
-	r.mu.Lock()
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	if r.started {
-		r.mu.Unlock()
 		return errors.New("audit file reader has already started")
 	}
 	if r.stopped {
-		r.mu.Unlock()
 		return errors.New("audit file reader has stopped")
 	}
 	r.started = true
-	r.mu.Unlock()
+	r.setRuntimeState("starting", "")
 
 	cursorData, ok, err := store.GetCheckpoint(ctx, r.db, "audit_file")
 	if err != nil {
@@ -135,18 +143,18 @@ func (r *AuditFileReader) Start(ctx context.Context, handle func(Record) error) 
 	if err := r.readNewLines(runCtx, handle); err != nil {
 		r.markStartFailure()
 		cancel()
+		r.setRuntimeState("error", err.Error())
 		return fmt.Errorf("initial audit file read failed: %w", err)
 	}
 
 	r.wg.Add(1)
+	r.setRuntimeState("running", "")
 	go r.run(runCtx, handle)
 	return nil
 }
 
 func (r *AuditFileReader) markStartFailure() {
-	r.mu.Lock()
 	r.started = false
-	r.mu.Unlock()
 }
 
 func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) {
@@ -156,18 +164,26 @@ func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) {
 	for {
 		select {
 		case <-ctx.Done():
+			r.setRuntimeState("stopped", "")
 			return
 		case <-r.stopCh:
+			r.setRuntimeState("stopped", "")
 			return
 		case <-ticker.C:
 			if err := r.readNewLines(ctx, handle); err != nil {
 				r.logger.Error("read audit file", "error", err)
+				r.setRuntimeState("error", err.Error())
+			} else {
+				r.setRuntimeState("running", "")
 			}
 		}
 	}
 }
 
 func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -199,7 +215,8 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 		if r.position > info.Size() {
 			r.position = 0
 		}
-		return r.readFile(ctx, current, info.Size(), r.device, r.inode, r.position, handle)
+		_, err := r.readFile(ctx, current, info.Size(), r.device, r.inode, r.position, handle)
+		return err
 	}
 
 	saved := auditFileIdentity{Device: r.device, Inode: r.inode}
@@ -214,16 +231,46 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 		if found {
 			defer oldFile.Close()
 			position := r.position
-			exhausted, err := r.readFile(ctx, oldFile, oldInfo.Size(), saved.Device, saved.Inode, position, handle)
+			capturedSize := oldInfo.Size()
+			exhausted, err := r.readFile(ctx, oldFile, capturedSize, saved.Device, saved.Inode, position, handle)
 			if err != nil {
 				return err
 			}
 			if !exhausted {
+				r.oldStableSize = 0
+				r.oldStableChecks = 0
+				return nil
+			}
+
+			// auditd may keep an open descriptor and append to a renamed file.
+			// Require two consecutive polls to observe the same EOF size before
+			// switching, so late appends are drained rather than skipped.
+			oldInfo, err = oldFile.Stat()
+			if err != nil {
+				return fmt.Errorf("restat rotated audit file: %w", err)
+			}
+			currentSize := oldInfo.Size()
+			if currentSize != capturedSize {
+				r.oldStableSize = 0
+				r.oldStableChecks = 0
+				r.logger.Info("rotated audit file grew after read", "captured_size", capturedSize,
+					"current_size", currentSize, "inode", saved.Inode)
+				return nil
+			}
+			if r.oldStableSize == currentSize {
+				r.oldStableChecks++
+			} else {
+				r.oldStableSize = currentSize
+				r.oldStableChecks = 1
+			}
+			if r.oldStableChecks < 2 {
 				return nil
 			}
 			if err := r.persistCheckpoint(ctx, 0, currentIdentity.Device, currentIdentity.Inode); err != nil {
 				return err
 			}
+			r.oldStableSize = 0
+			r.oldStableChecks = 0
 		} else {
 			r.logger.Warn("audit log continuity warning: saved inode not found; resuming at beginning of current file",
 				"old_device", saved.Device, "old_inode", saved.Inode, "path", r.path)
@@ -268,14 +315,21 @@ func (r *AuditFileReader) findIdentity(identity auditFileIdentity) (*os.File, os
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			continue
+			return nil, nil, false, fmt.Errorf("open rotated audit file %q during inode search: %w", path, err)
 		}
 		info, err := file.Stat()
 		if err != nil {
 			file.Close()
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, nil, false, fmt.Errorf("stat rotated audit file %q during inode search: %w", path, err)
 		}
 		found, ok := linuxAuditIdentity(info)
+		if !ok {
+			file.Close()
+			return nil, nil, false, fmt.Errorf("determine device/inode for rotated audit file %q", path)
+		}
 		if ok && found.Inode == identity.Inode &&
 			(identity.Device == 0 || found.Device == identity.Device) {
 			return file, info, true, nil
@@ -286,6 +340,9 @@ func (r *AuditFileReader) findIdentity(identity auditFileIdentity) (*os.File, os
 }
 
 func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int64, device, inode uint64, position int64, handle func(Record) error) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if position > size {
 		r.logger.Warn("audit log copytruncate detected", "old_position", position, "new_size", size)
 		position = 0
@@ -299,6 +356,9 @@ func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int6
 	buf := make([]byte, 32<<10)
 
 	for scan < size {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		chunkStart := scan
 		n, err := file.ReadAt(buf, scan)
 		if n > 0 {
@@ -390,10 +450,26 @@ func (r *AuditFileReader) persistCheckpoint(ctx context.Context, position int64,
 	return nil
 }
 
+func (r *AuditFileReader) setRuntimeState(state, lastError string) {
+	r.runtimeMu.Lock()
+	r.runtimeState = state
+	r.lastError = lastError
+	r.runtimeMu.Unlock()
+}
+
+func (r *AuditFileReader) RuntimeHealth() (string, string) {
+	r.runtimeMu.Lock()
+	defer r.runtimeMu.Unlock()
+	return r.runtimeState, r.lastError
+}
+
 func (r *AuditFileReader) Stop() {
 	r.stopOnce.Do(func() {
-		r.mu.Lock()
+		r.lifecycleMu.Lock()
 		r.stopped = true
+		r.lifecycleMu.Unlock()
+
+		r.mu.Lock()
 		cancel := r.cancel
 		r.mu.Unlock()
 		if cancel != nil {
@@ -404,6 +480,7 @@ func (r *AuditFileReader) Stop() {
 		default:
 			close(r.stopCh)
 		}
+		r.setRuntimeState("stopped", "")
 	})
 	r.wg.Wait()
 }

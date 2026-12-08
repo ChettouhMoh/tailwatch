@@ -29,6 +29,11 @@ type Health struct {
 	AuditSource     AuditSource        `json:"audit_source"`
 	UpdatedAt       time.Time          `json:"updated_at"`
 
+	SelectedCollector     string `json:"selected_collector,omitempty"`
+	CollectorStartup      string `json:"collector_startup,omitempty"`
+	CollectorRuntimeState string `json:"collector_runtime_state,omitempty"`
+	LastCollectorError    string `json:"last_collector_error,omitempty"`
+
 	JournalReadable    bool       `json:"journal_readable"`
 	JournalError       string     `json:"journal_error,omitempty"`
 	OpenSSHSource      bool       `json:"openssh_source"`

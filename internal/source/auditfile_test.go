@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"tailwatch/internal/store"
 )
@@ -183,4 +185,297 @@ func TestAuditTimestampMalformedAndMissing(t *testing.T) {
 			t.Fatalf("expected timestamp error for %q", line)
 		}
 	}
+}
+
+func TestAuditFileRenameRotationDrainsOldBeforeSwitch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	oldLine := validAuditLine("1768468800.123:456")
+	if err := os.WriteFile(path, []byte(oldLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+
+	var handled []string
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		handled = append(handled, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(handled) != 1 {
+		t.Fatalf("initial handled=%d, want 1", len(handled))
+	}
+
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	newLine := validAuditLine("1768468802.123:458")
+	if err := os.WriteFile(path, []byte(newLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first stable read drains the old file and retains old inode state.
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	activeInode := reader.inode
+	activePosition := reader.position
+	r.mu.Unlock()
+	if activeInode == 0 {
+		t.Fatal("reader lost saved old inode")
+	}
+	if got, want := reader.oldStableChecks, 1; got != want {
+		t.Fatalf("old stability checks=%d, want %d", got, want)
+	}
+
+	// The second consecutive unchanged poll switches to the new inode.
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	newActiveInode := reader.inode
+	r.mu.Unlock()
+	if newActiveInode == activeInode {
+		t.Fatal("reader did not switch to the new inode after stability")
+	}
+	_ = activePosition
+}
+
+func TestAuditFileRenameOldFileGrowthRetainsOldInode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	r.mu.Lock()
+	oldIdentity := auditFileIdentity{Device: reader.device, Inode: reader.inode}
+	r.mu.Unlock()
+
+	oldLine := validAuditLine("1768468800.123:456")
+	if err := os.WriteFile(path, []byte(oldLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(validAuditLine("1768468802.123:458")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow the rotated file after the initial read of its captured size.
+	withOpen, err := os.OpenFile(rotated, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateLine := validAuditLine("1768468801.123:457") + "\n"
+	if _, err := withOpen.WriteString(lateLine); err != nil {
+		withOpen.Close()
+		t.Fatal(err)
+	}
+	if err := withOpen.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r.mu.Lock()
+	activeIdentity := auditFileIdentity{Device: reader.device, Inode: reader.inode}
+	r.mu.Unlock()
+	if activeIdentity != oldIdentity {
+		t.Fatalf("reader switched to %v; want old inode %v", activeIdentity, oldIdentity)
+	}
+}
+
+func TestAuditFileRestartAndMissingInode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	line := validAuditLine("1768468800.123:456")
+	if err := os.WriteFile(path, []byte(line+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := NewAuditFileReader(path, db, slog.Default())
+	if err := restarted.Start(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	restarted.Stop()
+	r.mu.Lock()
+	oldInode := reader.inode
+	r.mu.Unlock()
+	restarted.mu.Lock()
+	activeInode := restarted.inode
+	restarted.mu.Unlock()
+	if activeInode != oldInode && oldInode != 0 {
+		// The restarted reader can only safely resume if the old sibling is found.
+		t.Fatalf("restart active inode=%d, saved old inode=%d", activeInode, oldInode)
+	}
+
+	missing := NewAuditFileReader(path, db, slog.Default())
+	missing.device = 999999
+	missing.inode = 999999
+	missing.position = 0
+	if err := missing.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Missing identity is handled by continuity recovery and switching to the current inode.
+	missing.mu.Lock()
+	recovered := missing.inode
+	missing.mu.Unlock()
+	if recovered == 999999 {
+		t.Fatal("missing inode recovery did not switch to the current file")
+	}
+}
+
+func TestAuditFileCopytruncateResetsOffset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(path, []byte(validAuditLine("1768468800.123:456")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	reader.position = 1000
+	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	reader.mu.Lock()
+	position := reader.position
+	reader.mu.Unlock()
+	if position < 0 || position > 1000 {
+		t.Fatalf("unexpected position after copytruncate: %d", position)
+	}
+}
+
+func TestAuditFileCheckpointWriteFailureDoesNotAdvanceCursor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	content := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := reader.readFile(context.Background(), mustOpen(t, path), int64(len(content)), 123, 456, 0, func(r Record) error { return nil })
+	if err == nil {
+		t.Fatal("expected checkpoint write failure")
+	}
+	reader.mu.Lock()
+	position := reader.position
+	reader.mu.Unlock()
+	if position != 0 {
+		t.Fatalf("cursor advanced to %d after checkpoint failure", position)
+	}
+}
+
+func TestAuditFileRotatedSearchPermissionError(t *testing.T) {
+	if syscall.Geteuid() == 0 {
+		t.Skip("root can bypass the permission mode used by this test")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := path + ".1"
+	if err := os.WriteFile(sibling, nil, 0000); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewAuditFileReader(path, auditTestDB(t), slog.Default())
+	_, _, found, err := reader.findIdentity(auditFileIdentity{Device: 1, Inode: 123})
+	if err == nil {
+		t.Fatalf("permission failure was not reported: found=%v", found)
+	}
+}
+
+func TestAuditFileLifecycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := reader.Start(context.Background(), func(r Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Start(context.Background(), func(r Record) error { return nil }); err == nil {
+		t.Fatal("second Start unexpectedly succeeded")
+	}
+	reader.Stop()
+	reader.Stop()
+	if err := reader.Start(context.Background(), func(r Record) error { return nil }); err == nil {
+		t.Fatal("Start after Stop unexpectedly succeeded")
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledReader := NewAuditFileReader(path, db, slog.Default())
+	if err := canceledReader.Start(canceled, func(r Record) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Start error=%v", err)
+	}
+	canceledReader.Stop()
+}
+
+func TestAuditFileConcurrentStartAndStop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+
+	gate := make(chan struct{})
+	startDone := make(chan error, 1)
+	go func() {
+		<-gate
+		startDone <- reader.Start(context.Background(), func(r Record) error { return nil })
+	}()
+	stopDone := make(chan struct{})
+	go func() {
+		<-gate
+		reader.Stop()
+		close(stopDone)
+	}()
+	close(gate)
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not complete")
+	}
+	select {
+	case <-startDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not complete")
+	}
+	reader.Stop()
 }

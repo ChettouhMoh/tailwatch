@@ -197,8 +197,6 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 	daemon.StartDeliveryWorker(ctx, senderMgr, logger)
 	defer daemon.StopDeliveryWorker()
 
-	go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode)
-
 	srv, err := dashboard.New(dashboard.Options{
 		DB: db, MasterKey: master, Config: cfg, Logger: logger,
 		Send: senderMgr, Secure: cfg.Dashboard.Bind == "https",
@@ -235,8 +233,16 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		logger.Info("starting audit file reader", "path", "/var/log/audit/audit.log")
 		auditFileReader = source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
 		if err := auditFileReader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) }); err != nil {
+			recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+				"tailscale_audit_file", false, "error", err.Error())
 			return fmt.Errorf("failed to start audit file reader: %w", err)
 		}
+		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_file", true, "running", "")
+		go healthLoopWithRuntime(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_file", func() (string, string) {
+				return auditFileReader.RuntimeHealth()
+			})
 		// Keep the service alive while the audit file reader runs
 		<-ctx.Done()
 		if auditFileReader != nil {
@@ -248,27 +254,33 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		// Tailscale SSH with journal audit records
 		sub = source.SubAudit
 		logger.Info("starting journal collector for Tailscale SSH audit records")
-		if err := daemon.FollowMode(ctx, mode, source.SubAudit, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Warn("collector stopped", "error", err)
-		}
-		return ctx.Err()
+		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_journal", true, "running", "")
+		go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_journal", func() (string, string) { return "running", "" })
+		err := daemon.FollowMode(ctx, mode, source.SubAudit, statePath, stderr)
+		return handleJournalCollectorError(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode, "tailscale_audit_journal", err)
 
 	case mode == source.ModeTailscale && auditSource == source.AuditSourceLegacy:
 		// Tailscale SSH with legacy diagnostic parser
 		sub = source.SubLegacy
 		logger.Info("starting journal collector for Tailscale SSH legacy diagnostics")
-		if err := daemon.FollowMode(ctx, mode, source.SubLegacy, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Warn("collector stopped", "error", err)
-		}
-		return ctx.Err()
+		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_legacy_journal", true, "running", "")
+		go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_legacy_journal", func() (string, string) { return "running", "" })
+		err := daemon.FollowMode(ctx, mode, source.SubLegacy, statePath, stderr)
+		return handleJournalCollectorError(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode, "tailscale_legacy_journal", err)
 
 	default:
 		// Standard OpenSSH (Mode A and B) - use legacy journal collector
 		logger.Info("starting journal collector for OpenSSH")
-		if err := daemon.FollowMode(ctx, mode, sub, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Warn("collector stopped", "error", err)
-		}
-		return ctx.Err()
+		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"openssh_journal", true, "running", "")
+		go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"openssh_journal", func() (string, string) { return "running", "" })
+		err := daemon.FollowMode(ctx, mode, sub, statePath, stderr)
+		return handleJournalCollectorError(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode, "openssh_journal", err)
 	}
 }
 
@@ -319,12 +331,28 @@ func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
 	}
 }
 
-func healthLoop(ctx context.Context, db *sql.DB, binary, mode string) {
+func recordCollectorHealth(ctx context.Context, db *sql.DB, binary, mode, selected string,
+	startupSuccess bool, runtimeState, lastError string) {
+	h, _, _ := source.Detect(ctx, source.Mode(mode), binary)
+	h.SelectedCollector = selected
+	if startupSuccess {
+		h.CollectorStartup = "success"
+	} else {
+		h.CollectorStartup = "failed"
+	}
+	h.CollectorRuntimeState = runtimeState
+	h.LastCollectorError = lastError
+	if data, err := json.Marshal(h); err == nil {
+		_ = store.PutHealth(ctx, db, string(data))
+	}
+}
+
+func healthLoop(ctx context.Context, db *sql.DB, binary, mode, selected string,
+	runtime func() (string, string)) {
 	record := func() {
-		h, _, _ := source.Detect(ctx, source.Mode(mode), binary)
-		if data, err := json.Marshal(h); err == nil {
-			store.PutHealth(ctx, db, string(data))
-		}
+		state, lastError := runtime()
+		startupSuccess := state != "error" && state != "stopped"
+		recordCollectorHealth(ctx, db, binary, mode, selected, startupSuccess, state, lastError)
 	}
 	record()
 	tick := time.NewTicker(time.Minute)
@@ -339,6 +367,24 @@ func healthLoop(ctx context.Context, db *sql.DB, binary, mode string) {
 	}
 }
 
+func healthLoopWithRuntime(ctx context.Context, db *sql.DB, binary, mode, selected string,
+	runtime func() (string, string)) {
+	healthLoop(ctx, db, binary, mode, selected, runtime)
+}
+
+func handleJournalCollectorError(ctx context.Context, db *sql.DB, binary, mode, selected string, err error) error {
+	if ctx.Err() != nil {
+		recordCollectorHealth(ctx, db, binary, mode, selected, true, "stopped", ctx.Err().Error())
+		return ctx.Err()
+	}
+	if err == nil {
+		recordCollectorHealth(ctx, db, binary, mode, selected, true, "stopped", "")
+		return nil
+	}
+	recordCollectorHealth(ctx, db, binary, mode, selected, true, "error", err.Error())
+	return fmt.Errorf("%s collector stopped: %w", selected, err)
+}
+
 func buildSender(ctx context.Context, db *sql.DB, master []byte, cfg *config.Config) notifier.Sender {
 	raw, ok, _ := store.GetSetting(ctx, db, "notification_config")
 	if !ok {
@@ -346,10 +392,10 @@ func buildSender(ctx context.Context, db *sql.DB, master []byte, cfg *config.Con
 		return sender
 	}
 	var stored struct {
-		Provider     string            `json:"provider"`
-		WebhookURL   string            `json:"webhook_url"`
-		Credential   string            `json:"credential"`
-		Telegram     struct {
+		Provider   string `json:"provider"`
+		WebhookURL string `json:"webhook_url"`
+		Credential string `json:"credential"`
+		Telegram   struct {
 			ChatID string `json:"chat_id"`
 		} `json:"telegram"`
 		WhatsApp config.WhatsAppConfig `json:"whatsapp"`

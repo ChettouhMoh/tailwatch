@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"tailwatch/internal/events"
+	"tailwatch/internal/store"
 )
 
 func TestCLIReplay(t *testing.T) {
@@ -96,5 +97,26 @@ func TestReplayWithoutChatCredentials(t *testing.T) {
 	}
 	if bytes.Count(output.Bytes(), []byte("\n")) != 4 {
 		t.Fatal("missing replay events")
+	}
+}
+
+func TestHandleJournalCollectorError(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "tailwatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	wantErr := errors.New("journalctl stopped")
+	err = handleJournalCollectorError(context.Background(), db, "tailscale", "openssh", "openssh_journal", wantErr)
+	if err == nil || !errors.Is(err, wantErr) {
+		t.Fatalf("real collector error not propagated: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = handleJournalCollectorError(ctx, db, "tailscale", "openssh", "openssh_journal", context.Canceled)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation error=%v, want context.Canceled", err)
 	}
 }
