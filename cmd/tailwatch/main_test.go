@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"tailwatch/internal/config"
 	"tailwatch/internal/events"
+	"tailwatch/internal/store"
 )
 
 func TestCLIReplay(t *testing.T) {
@@ -97,6 +100,25 @@ func TestReplayWithoutChatCredentials(t *testing.T) {
 	if bytes.Count(output.Bytes(), []byte("\n")) != 4 {
 		t.Fatal("missing replay events")
 	}
+}
+
+func TestServePropagatesBootstrapReadError(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tailwatch.db")
+	bootstrapPath := filepath.Join(dir, "bootstrap.json")
+	if err := os.WriteFile(bootstrapPath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := serve(context.Background(), &config.Config{}, dbPath, bootstrapPath,
+		filepath.Join(dir, "journal.json"), io.Discard, io.Discard, slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "bootstrap") {
+		t.Fatalf("serve bootstrap error=%v", err)
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 }
 
 func TestHandleJournalCollectorError(t *testing.T) {

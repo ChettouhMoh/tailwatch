@@ -173,7 +173,10 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 	}
 	defer db.Close()
 
-	boot, _, _ := store.ReadBootstrap(bootstrapPath)
+	boot, _, err := store.ReadBootstrap(bootstrapPath)
+	if err != nil {
+		return fmt.Errorf("load bootstrap credential: %w", err)
+	}
 	if err := store.Provision(ctx, db, filepath.Dir(dbFile), boot); err != nil {
 		return fmt.Errorf("provision: %w", err)
 	}
