@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"tailwatch/internal/events"
-	"tailwatch/internal/store"
 )
 
 func TestCLIReplay(t *testing.T) {
@@ -101,22 +100,21 @@ func TestReplayWithoutChatCredentials(t *testing.T) {
 }
 
 func TestHandleJournalCollectorError(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "tailwatch.db"))
-	if err != nil {
-		t.Fatal(err)
+	startup, runtime, _, terminalErr := collectorTerminalState(context.Background(), false, errors.New("journalctl start failed"))
+	if startup != "failed" || runtime != "error" || terminalErr == nil {
+		t.Fatalf("startup failure state: startup=%q runtime=%q terminal=%v", startup, runtime, terminalErr)
 	}
-	defer db.Close()
 
 	wantErr := errors.New("journalctl stopped")
-	err = handleJournalCollectorError(context.Background(), db, "tailscale", "openssh", "openssh_journal", wantErr)
-	if err == nil || !errors.Is(err, wantErr) {
-		t.Fatalf("real collector error not propagated: %v", err)
+	startup, runtime, lastError, terminalErr := collectorTerminalState(context.Background(), true, wantErr)
+	if startup != "success" || runtime != "error" || lastError != wantErr.Error() || !errors.Is(terminalErr, wantErr) {
+		t.Fatalf("runtime error state: startup=%q runtime=%q error=%q terminal=%v", startup, runtime, lastError, terminalErr)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = handleJournalCollectorError(ctx, db, "tailscale", "openssh", "openssh_journal", context.Canceled)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancellation error=%v, want context.Canceled", err)
+	startup, runtime, _, terminalErr = collectorTerminalState(ctx, true, context.Canceled)
+	if startup != "success" || runtime != "stopped" || !errors.Is(terminalErr, context.Canceled) {
+		t.Fatalf("normal shutdown state: startup=%q runtime=%q terminal=%v", startup, runtime, terminalErr)
 	}
 }

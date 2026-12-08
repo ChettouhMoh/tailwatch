@@ -245,6 +245,72 @@ func TestAuditFileRenameRotationDrainsOldBeforeSwitch(t *testing.T) {
 	_ = activePosition
 }
 
+func TestAuditFileRenameActualRecordSequence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := reader.readNewLines(context.Background(), func(Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	oldLine := validAuditLine("1768468800.123:456")
+	if err := os.WriteFile(path, []byte(oldLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	newContent := validAuditLine("1768468802.123:458") + "\n"
+	if err := os.WriteFile(path, []byte(newContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sequence []string
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequence) != 1 || sequence[0] != "1768468800.123:456" {
+		t.Fatalf("first poll sequence=%v, want old record only", sequence)
+	}
+
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequence) != 2 ||
+		sequence[0] != "1768468800.123:456" ||
+		sequence[1] != "1768468802.123:458" {
+		t.Fatalf("record sequence=%v, want old then new", sequence)
+	}
+
+	raw, ok, err := store.GetCheckpoint(context.Background(), db, "audit_file")
+	if err != nil || !ok {
+		t.Fatalf("read final checkpoint: ok=%v err=%v", ok, err)
+	}
+	var cp auditFileCheckpoint
+	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, _ := linuxAuditIdentity(info)
+	if cp.Inode != identity.Inode || cp.Device != identity.Device || cp.Position != int64(len(newContent)) {
+		t.Fatalf("final checkpoint=%+v, want inode/device %v and offset %d", cp, identity, len(newContent))
+	}
+}
+
 func TestAuditFileRenameOldFileGrowthRetainsOldInode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.log")
@@ -290,11 +356,34 @@ func TestAuditFileRenameOldFileGrowthRetainsOldInode(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var sequence []string
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequence) != 1 || sequence[0] != "1768468801.123:457" {
+		t.Fatalf("late growth sequence=%v, want late old record", sequence)
+	}
+
 	r.mu.Lock()
 	activeIdentity := auditFileIdentity{Device: reader.device, Inode: reader.inode}
 	r.mu.Unlock()
 	if activeIdentity != oldIdentity {
 		t.Fatalf("reader switched to %v; want old inode %v", activeIdentity, oldIdentity)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := reader.readNewLines(context.Background(), func(r Record) error {
+			sequence = append(sequence, r.Cursor)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sequence[len(sequence)-1] != "1768468802.123:458" {
+		t.Fatalf("sequence after switch=%v, want new-inode record last", sequence)
 	}
 }
 
@@ -351,25 +440,104 @@ func TestAuditFileRestartAndMissingInode(t *testing.T) {
 	}
 }
 
+func TestAuditFileRestartAfterRotationResumesOldUnreadRecord(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	initial := NewAuditFileReader(path, db, slog.Default())
+	if err := initial.readNewLines(context.Background(), func(Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	initial.mu.Lock()
+	oldIdentity := auditFileIdentity{Device: initial.device, Inode: initial.inode}
+	initial.mu.Unlock()
+
+	oldLine := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(oldLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	newContent := validAuditLine("1768468802.123:458") + "\n"
+	if err := os.WriteFile(path, []byte(newContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := NewAuditFileReader(path, db, slog.Default())
+	var sequence []string
+	if err := restarted.Start(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restarted.Stop()
+
+	if len(sequence) != 1 || sequence[0] != "1768468800.123:456" {
+		t.Fatalf("restart sequence=%v, want unread old record only", sequence)
+	}
+	restarted.mu.Lock()
+	activeIdentity := auditFileIdentity{Device: restarted.device, Inode: restarted.inode}
+	restarted.mu.Unlock()
+	if activeIdentity != oldIdentity {
+		t.Fatalf("restart active identity=%v, want saved old identity=%v", activeIdentity, oldIdentity)
+	}
+}
+
 func TestAuditFileCopytruncateResetsOffset(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	if err := os.WriteFile(path, []byte(validAuditLine("1768468800.123:456")+"\n"), 0600); err != nil {
+	initial := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
 		t.Fatal(err)
 	}
 	db := auditTestDB(t)
 	reader := NewAuditFileReader(path, db, slog.Default())
-	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+	var sequence []string
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	reader.position = 1000
-	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
+	infoBefore, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityBefore, _ := linuxAuditIdentity(infoBefore)
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	different := validAuditLine("1768468803.123:459") + "\n"
+	if err := os.WriteFile(path, []byte(different), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	reader.mu.Lock()
 	position := reader.position
 	reader.mu.Unlock()
-	if position < 0 || position > 1000 {
-		t.Fatalf("unexpected position after copytruncate: %d", position)
+	if len(sequence) != 2 || sequence[1] != "1768468803.123:459" {
+		t.Fatalf("copytruncate sequence=%v", sequence)
+	}
+	infoAfter, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityAfter, _ := linuxAuditIdentity(infoAfter)
+	if identityBefore != identityAfter {
+		t.Fatalf("copytruncate replaced inode: before=%v after=%v", identityBefore, identityAfter)
+	}
+	if position != int64(len(different)) {
+		t.Fatalf("copytruncate offset=%d, want %d", position, len(different))
 	}
 }
 
@@ -447,35 +615,52 @@ func TestAuditFileLifecycle(t *testing.T) {
 
 func TestAuditFileConcurrentStartAndStop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	if err := os.WriteFile(path, nil, 0600); err != nil {
+	line := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
 		t.Fatal(err)
 	}
 	db := auditTestDB(t)
 	reader := NewAuditFileReader(path, db, slog.Default())
 
-	gate := make(chan struct{})
+	handlerEntered := make(chan struct{})
+	releaseHandler := make(chan struct{})
 	startDone := make(chan error, 1)
 	go func() {
-		<-gate
-		startDone <- reader.Start(context.Background(), func(r Record) error { return nil })
+		startDone <- reader.Start(context.Background(), func(r Record) error {
+			close(handlerEntered)
+			<-releaseHandler
+			return nil
+		})
 	}()
+
+	select {
+	case <-handlerEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not reach initial handler")
+	}
+
 	stopDone := make(chan struct{})
 	go func() {
-		<-gate
 		reader.Stop()
 		close(stopDone)
 	}()
-	close(gate)
 
 	select {
 	case <-stopDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop did not complete")
+		t.Fatal("Stop completed before Start initialization was released")
+	default:
 	}
+
+	close(releaseHandler)
 	select {
 	case <-startDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Start did not complete")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not complete after Start was released")
 	}
 	reader.Stop()
 }

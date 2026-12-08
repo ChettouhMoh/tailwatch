@@ -222,6 +222,12 @@ func (a *App) FollowMode(ctx context.Context, mode source.Mode, sub source.Tails
 	})
 }
 
+func (a *App) FollowModeWithStartup(ctx context.Context, mode source.Mode, sub source.TailscaleSubSource, statePath string, stderr io.Writer, started func()) error {
+	return a.followWith(ctx, statePath, stderr, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
+		return source.FollowModeWithStartup(ctx, mode, sub, since, cursor, stderr, started, handle)
+	})
+}
+
 func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer, follow func(context.Context, int64, string, io.Writer, func(source.Record) error) error) error {
 	if statePath == "" {
 		return errors.New("live monitoring requires a state file")

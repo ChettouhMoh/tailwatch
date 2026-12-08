@@ -3,6 +3,9 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -42,5 +45,87 @@ func TestReadRejectsBrokenExport(t *testing.T) {
 	err := Read(context.Background(), strings.NewReader("{}\nnot-json"), func(Record) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Fatalf("expected line number; got %v", err)
+	}
+}
+
+func helperJournalCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmdArgs := append([]string{"-test.run=TestJournalHelperProcess", "--"}, args...)
+	cmd := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+	cmd.Env = append(os.Environ(), "GO_WANT_JOURNAL_HELPER=1")
+	return cmd
+}
+
+func TestJournalHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_JOURNAL_HELPER") != "1" {
+		return
+	}
+	mode := ""
+	for _, arg := range os.Args {
+		if strings.HasPrefix(arg, "mode=") {
+			mode = strings.TrimPrefix(arg, "mode=")
+		}
+	}
+	switch mode {
+	case "invalid":
+		os.Stdout.WriteString("not-json\n")
+	case "cancel":
+		os.Stdout.WriteString("{}\n")
+	default:
+		os.Stdout.WriteString("{\"MESSAGE\":\"test\"}\n")
+	}
+	os.Exit(0)
+}
+
+func TestRunJournalPreservesHandlerError(t *testing.T) {
+	original := journalCommandContext
+	journalCommandContext = helperJournalCommand
+	defer func() { journalCommandContext = original }()
+
+	want := errors.New("handler-specific-failure")
+	child, cancel := context.WithCancel(context.Background())
+	err := runJournal(child, cancel, nil, os.Stderr, nil, func(Record) error { return want })
+	if !errors.Is(err, want) {
+		t.Fatalf("runJournal error=%v, want handler error", err)
+	}
+}
+
+func TestRunJournalPreservesInvalidJSONError(t *testing.T) {
+	original := journalCommandContext
+	journalCommandContext = helperJournalCommand
+	defer func() { journalCommandContext = original }()
+
+	child, cancel := context.WithCancel(context.Background())
+	err := runJournal(child, cancel, []string{"mode=invalid"}, os.Stderr, nil, func(Record) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "journal JSON") {
+		t.Fatalf("invalid JSON error=%v", err)
+	}
+}
+
+func TestRunJournalPreservesParentCancellation(t *testing.T) {
+	original := journalCommandContext
+	journalCommandContext = helperJournalCommand
+	defer func() { journalCommandContext = original }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	child, childCancel := context.WithCancel(ctx)
+	err := runJournal(child, childCancel, []string{"mode=cancel"}, os.Stderr, nil, func(Record) error { return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("parent cancellation error=%v", err)
+	}
+}
+
+func TestRunJournalPreservesCommandStartFailure(t *testing.T) {
+	original := journalCommandContext
+	journalCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "tailwatch-command-that-does-not-exist")
+	}
+	defer func() { journalCommandContext = original }()
+
+	child, cancel := context.WithCancel(context.Background())
+	err := runJournal(child, cancel, nil, os.Stderr, nil, func(Record) error { return nil })
+	var startup *JournalStartupError
+	if !errors.As(err, &startup) {
+		t.Fatalf("startup error=%T %v", err, err)
 	}
 }

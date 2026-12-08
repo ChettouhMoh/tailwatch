@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -232,15 +233,18 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		// Tailscale SSH with audit file source - start AuditFileReader only
 		logger.Info("starting audit file reader", "path", "/var/log/audit/audit.log")
 		auditFileReader = source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
+		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_file", "starting", "starting", "")
 		if err := auditFileReader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) }); err != nil {
 			recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-				"tailscale_audit_file", false, "error", err.Error())
+				"tailscale_audit_file", "failed", "error", err.Error())
 			return fmt.Errorf("failed to start audit file reader: %w", err)
 		}
 		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"tailscale_audit_file", true, "running", "")
-		go healthLoopWithRuntime(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"tailscale_audit_file", func() (string, string) {
+			"tailscale_audit_file", "success", "running", "")
+		state := newCollectorHealthState("success", "running", "")
+		healthLoopStop := startHealthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_file", state, func() (string, string) {
 				return auditFileReader.RuntimeHealth()
 			})
 		// Keep the service alive while the audit file reader runs
@@ -248,39 +252,31 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		if auditFileReader != nil {
 			auditFileReader.Stop()
 		}
+		runtime, lastError := auditFileReader.RuntimeHealth()
+		state.setRuntime(runtime, lastError)
+		healthLoopStop()
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recordCollectorHealth(finalCtx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+			"tailscale_audit_file", "success", runtime, lastError)
+		finalCancel()
 		return ctx.Err()
 
 	case mode == source.ModeTailscale && auditSource == source.AuditSourceJournal:
 		// Tailscale SSH with journal audit records
 		sub = source.SubAudit
 		logger.Info("starting journal collector for Tailscale SSH audit records")
-		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"tailscale_audit_journal", true, "running", "")
-		go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"tailscale_audit_journal", func() (string, string) { return "running", "" })
-		err := daemon.FollowMode(ctx, mode, source.SubAudit, statePath, stderr)
-		return handleJournalCollectorError(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode, "tailscale_audit_journal", err)
+		return runJournalCollector(ctx, db, daemon, logger, cfg, statePath, stderr, mode, source.SubAudit, "tailscale_audit_journal")
 
 	case mode == source.ModeTailscale && auditSource == source.AuditSourceLegacy:
 		// Tailscale SSH with legacy diagnostic parser
 		sub = source.SubLegacy
 		logger.Info("starting journal collector for Tailscale SSH legacy diagnostics")
-		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"tailscale_legacy_journal", true, "running", "")
-		go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"tailscale_legacy_journal", func() (string, string) { return "running", "" })
-		err := daemon.FollowMode(ctx, mode, source.SubLegacy, statePath, stderr)
-		return handleJournalCollectorError(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode, "tailscale_legacy_journal", err)
+		return runJournalCollector(ctx, db, daemon, logger, cfg, statePath, stderr, mode, source.SubLegacy, "tailscale_legacy_journal")
 
 	default:
 		// Standard OpenSSH (Mode A and B) - use legacy journal collector
 		logger.Info("starting journal collector for OpenSSH")
-		recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"openssh_journal", true, "running", "")
-		go healthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
-			"openssh_journal", func() (string, string) { return "running", "" })
-		err := daemon.FollowMode(ctx, mode, sub, statePath, stderr)
-		return handleJournalCollectorError(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode, "openssh_journal", err)
+		return runJournalCollector(ctx, db, daemon, logger, cfg, statePath, stderr, mode, sub, "openssh_journal")
 	}
 }
 
@@ -331,15 +327,10 @@ func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
 	}
 }
 
-func recordCollectorHealth(ctx context.Context, db *sql.DB, binary, mode, selected string,
-	startupSuccess bool, runtimeState, lastError string) {
+func recordCollectorHealth(ctx context.Context, db *sql.DB, binary, mode, selected, startupState, runtimeState, lastError string) {
 	h, _, _ := source.Detect(ctx, source.Mode(mode), binary)
 	h.SelectedCollector = selected
-	if startupSuccess {
-		h.CollectorStartup = "success"
-	} else {
-		h.CollectorStartup = "failed"
-	}
+	h.CollectorStartup = startupState
 	h.CollectorRuntimeState = runtimeState
 	h.LastCollectorError = lastError
 	if data, err := json.Marshal(h); err == nil {
@@ -347,42 +338,117 @@ func recordCollectorHealth(ctx context.Context, db *sql.DB, binary, mode, select
 	}
 }
 
-func healthLoop(ctx context.Context, db *sql.DB, binary, mode, selected string,
-	runtime func() (string, string)) {
-	record := func() {
-		state, lastError := runtime()
-		startupSuccess := state != "error" && state != "stopped"
-		recordCollectorHealth(ctx, db, binary, mode, selected, startupSuccess, state, lastError)
-	}
-	record()
-	tick := time.NewTicker(time.Minute)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			record()
+type collectorHealthState struct {
+	mu           sync.Mutex
+	startupState string
+	runtimeState string
+	lastError    string
+}
+
+func newCollectorHealthState(startup, runtime, lastError string) *collectorHealthState {
+	return &collectorHealthState{startupState: startup, runtimeState: runtime, lastError: lastError}
+}
+
+func (s *collectorHealthState) setStartup(state, runtime string) {
+	s.mu.Lock()
+	s.startupState = state
+	s.runtimeState = runtime
+	s.mu.Unlock()
+}
+
+func (s *collectorHealthState) setRuntime(runtime, lastError string) {
+	s.mu.Lock()
+	s.runtimeState = runtime
+	s.lastError = lastError
+	s.mu.Unlock()
+}
+
+func (s *collectorHealthState) snapshot() (string, string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startupState, s.runtimeState, s.lastError
+}
+
+func startHealthLoop(ctx context.Context, db *sql.DB, binary, mode, selected string,
+	state *collectorHealthState, runtime func() (string, string)) func() {
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		record := func() {
+			if runtime != nil {
+				runtimeState, lastError := runtime()
+				state.setRuntime(runtimeState, lastError)
+			}
+			startup, runtimeState, lastError := state.snapshot()
+			recordCollectorHealth(loopCtx, db, binary, mode, selected, startup, runtimeState, lastError)
 		}
+		record()
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-tick.C:
+				record()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 
-func healthLoopWithRuntime(ctx context.Context, db *sql.DB, binary, mode, selected string,
-	runtime func() (string, string)) {
-	healthLoop(ctx, db, binary, mode, selected, runtime)
+func runJournalCollector(ctx context.Context, db *sql.DB, daemon *app.App, logger *slog.Logger,
+	cfg *config.Config, statePath string, stderr io.Writer, mode source.Mode, sub source.TailscaleSubSource,
+	selected string) error {
+	_ = logger
+	state := newCollectorHealthState("starting", "starting", "")
+	recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+		selected, "starting", "starting", "")
+	healthLoopStop := startHealthLoop(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+		selected, state, func() (string, string) {
+			_, runtime, lastError := state.snapshot()
+			return runtime, lastError
+		})
+
+	started := false
+	err := daemon.FollowModeWithStartup(ctx, mode, sub, statePath, stderr, func() {
+		started = true
+		state.setStartup("success", "running")
+	})
+	healthLoopStop()
+
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer finalCancel()
+	startup, runtime, lastError, terminalErr := collectorTerminalState(ctx, started, err)
+	state.setStartup(startup, runtime)
+	state.setRuntime(runtime, lastError)
+	recordCollectorHealth(finalCtx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+		selected, startup, runtime, lastError)
+	if terminalErr != nil {
+		return terminalErr
+	}
+	if err != nil {
+		return fmt.Errorf("%s collector stopped: %w", selected, err)
+	}
+	return nil
 }
 
-func handleJournalCollectorError(ctx context.Context, db *sql.DB, binary, mode, selected string, err error) error {
+func collectorTerminalState(ctx context.Context, started bool, err error) (startup, runtime, lastError string, terminalErr error) {
+	startup = "failed"
+	if started {
+		startup = "success"
+	}
 	if ctx.Err() != nil {
-		recordCollectorHealth(ctx, db, binary, mode, selected, true, "stopped", ctx.Err().Error())
-		return ctx.Err()
+		return startup, "stopped", ctx.Err().Error(), ctx.Err()
 	}
 	if err == nil {
-		recordCollectorHealth(ctx, db, binary, mode, selected, true, "stopped", "")
-		return nil
+		return startup, "stopped", "", nil
 	}
-	recordCollectorHealth(ctx, db, binary, mode, selected, true, "error", err.Error())
-	return fmt.Errorf("%s collector stopped: %w", selected, err)
+	return startup, "error", err.Error(), err
 }
 
 func buildSender(ctx context.Context, db *sql.DB, master []byte, cfg *config.Config) notifier.Sender {

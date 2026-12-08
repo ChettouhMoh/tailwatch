@@ -209,33 +209,61 @@ func Follow(ctx context.Context, since int64, cursor string, stderr io.Writer, h
 	args := []string{"--follow", "--no-tail", "--no-pager", "--output=json",
 		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_COMM,_UID,_TRANSPORT", start}
 	args = append(args, legacyFilters()...)
-	return runJournal(child, cancel, args, stderr, handle)
+	return runJournal(child, cancel, args, stderr, nil, handle)
 }
 
 // FollowMode tails the journal for the selected mode.
 func FollowMode(ctx context.Context, mode Mode, sub TailscaleSubSource, since int64, cursor string, stderr io.Writer, handle func(Record) error) error {
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	return runJournal(child, cancel, followArgs(mode, sub, since, cursor), stderr, handle)
+	return FollowModeWithStartup(ctx, mode, sub, since, cursor, stderr, nil, handle)
 }
 
-func runJournal(child context.Context, cancel context.CancelFunc, args []string, stderr io.Writer, handle func(Record) error) error {
-	cmd := exec.CommandContext(child, "journalctl", args...)
+func FollowModeWithStartup(ctx context.Context, mode Mode, sub TailscaleSubSource, since int64, cursor string, stderr io.Writer, started func(), handle func(Record) error) error {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	return runJournal(child, cancel, followArgs(mode, sub, since, cursor), stderr, started, handle)
+}
+
+var journalCommandContext = exec.CommandContext
+
+type JournalStartupError struct {
+	Err error
+}
+
+func (e *JournalStartupError) Error() string {
+	return fmt.Sprintf("start journalctl: %v", e.Err)
+}
+func (e *JournalStartupError) Unwrap() error { return e.Err }
+
+func runJournal(child context.Context, cancel context.CancelFunc, args []string, stderr io.Writer, started func(), handle func(Record) error) error {
+	if err := child.Err(); err != nil {
+		return err
+	}
+	cmd := journalCommandContext(child, "journalctl", args...)
 	cmd.Stderr = stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start journalctl: %w", err)
+		if child.Err() != nil {
+			return child.Err()
+		}
+		return &JournalStartupError{Err: err}
+	}
+	if started != nil {
+		started()
 	}
 	readErr := Read(child, out, handle)
+	parentCanceled := child.Err() != nil
 	if readErr != nil {
 		cancel()
 	}
 	waitErr := cmd.Wait()
-	if child.Err() != nil {
-		return child.Err()
+	if parentCanceled {
+		if child.Err() != nil {
+			return child.Err()
+		}
+		return context.Canceled
 	}
 	if readErr != nil {
 		return readErr
