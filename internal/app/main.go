@@ -170,6 +170,38 @@ func (a *App) Replay(ctx context.Context, reader io.Reader) error {
 	return err
 }
 
+// handleRecord processes a single source record and persists the resulting event.
+// This is used by both journal and audit file collectors.
+func (a *App) HandleRecord(ctx context.Context, record source.Record) error {
+	session, err := record.Session()
+	if err != nil {
+		a.logger.Warn("skipping malformed SSH login record", "error", err, "cursor", record.Cursor)
+		return nil
+	}
+	if session == nil {
+		return nil
+	}
+	event, err := a.event(ctx, *session)
+	if err != nil {
+		return err
+	}
+	// Persist the event atomically with outbox entry and checkpoint
+	if a.persist != nil {
+		ev := store.FromEvent(event)
+		if _, err := store.Append(ctx, a.db, store.AppendTx{Event: ev}); err != nil {
+			return fmt.Errorf("append event: %w", err)
+		}
+	}
+	// For live mode, the DeliveryWorker handles remote delivery via the outbox.
+	// For replay mode (no persist), send directly to notify for local output.
+	if a.persist == nil {
+		if err := a.notify(ctx, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReplayWithNotify replays the journal and sends events to the provided notify function.
 // This is used for replay mode where events should be printed to stdout but not sent remotely.
 func (a *App) ReplayWithNotify(ctx context.Context, reader io.Reader, notify func(context.Context, events.Event) error) error {
