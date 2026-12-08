@@ -1,10 +1,41 @@
-{{define "nav"}}<nav>
-<div class="brand">Tailwatch</div>
-<a href="/overview" class="{{if eq .Active "overview"}}active{{end}}">Overview</a>
-<a href="/events" class="{{if eq .Active "events"}}active{{end}}">SSH events</a>
-<a href="/monitoring" class="{{if eq .Active "monitoring"}}active{{end}}">Monitoring</a>
-<a href="/trust" class="{{if eq .Active "trust"}}active{{end}}">Trust &amp; allowlists</a>
-<a href="/notifications" class="{{if eq .Active "notifications"}}active{{end}}">Notifications</a>
-<a href="/account" class="{{if eq .Active "account"}}active{{end}}">Account</a>
-<a href="/logout">Log out</a>
-</nav>{{end}}
+{{define "nav"}}
+<aside class="sidebar" id="sidebar">
+  <div class="sidebar__brand">
+    <a class="brand-link" href="/overview" aria-label="Tailwatch overview">
+      <img class="brand-wordmark" src="/logo/tailwatch-logo-dark.svg" alt="Tailwatch">
+      <img class="brand-mark" src="/logo/tailwatch-mark.svg" alt="">
+    </a>
+  </div>
+  <nav class="sidebar__nav" aria-label="Primary navigation">
+    <a href="/overview" class="nav-item {{if eq .Active "overview"}}active{{end}}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-4H4v4Zm10 0h6v-9h-6v9Zm0-16v4h6V4h-6Z"/></svg>
+      <span>Overview</span>
+    </a>
+    <a href="/events" class="nav-item {{if eq .Active "events"}}active{{end}}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16v14H4V5Zm2 2v10h12V7H6Zm2 2h8v2H8V9Zm0 4h5v2H8v-2Z"/></svg>
+      <span>SSH events</span>
+    </a>
+    <a href="/monitoring" class="nav-item {{if eq .Active "monitoring"}}active{{end}}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 4 6v5c0 5.1 3.4 9.8 8 11 4.6-1.2 8-5.9 8-11V6l-8-3Zm0 2.2 6 2.2v3.6c0 4-2.5 7.6-6 8.7-3.5-1.1-6-4.7-6-8.7V7.4l6-2.2Zm-1 3.3h2v5h-2v-5Zm0 7h2v2h-2v-2Z"/></svg>
+      <span>Monitoring</span>
+    </a>
+    <a href="/trust" class="nav-item {{if eq .Active "trust"}}active{{end}}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.1 8.9-8 11-4.9-2.1-8-6-8-11V5l8-3Zm0 2.2L6 6.3v4.8c0 3.8 2.2 6.8 6 8.7 3.8-1.9 6-4.9 6-8.7V6.3l-6-2.1Zm-1 3.3h2v5h-2v-5Zm0 7h2v2h-2v-2Z"/></svg>
+      <span>Trust &amp; allowlists</span>
+    </a>
+    <a href="/notifications" class="nav-item {{if eq .Active "notifications"}}active{{end}}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2Zm7-6-2-2v-4a5 5 0 0 0-4-4.9V4a1 1 0 1 0-2 0v1.1A5 5 0 0 0 7 10v4l-2 2v1h16v-1Z"/></svg>
+      <span>Notifications</span>
+    </a>
+  </nav>
+  <div class="sidebar__footer">
+    <a href="/account" class="nav-item {{if eq .Active "account"}}active{{end}}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4.4 0-8 2.2-8 5v1h16v-1c0-2.8-3.6-5-8-5Z"/></svg>
+      <span>Account</span>
+    </a>
+    <a href="/logout" class="nav-item nav-item--quiet">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H4v16h6v-2H6V6h4V4Zm3.5 4.5L15 10H9v4h6l-1.5 1.5L15 17l5-5-5-5-1.5 1.5Z"/></svg>
+      <span>Sign out</span>
+    </a>
+  </div>
+</aside>{{end}}

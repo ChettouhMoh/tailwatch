@@ -21,7 +21,7 @@ import (
 	"tailwatch/internal/store"
 )
 
-//go:embed templates/*.html static/*
+//go:embed templates/*.html static/* logo/*.svg
 var assets embed.FS
 
 // Server serves the dashboard.
@@ -78,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/login", s.handleLogin)
 	mux.HandleFunc("/logout", s.handleLogout)
 	mux.Handle("/static/", http.FileServer(http.FS(assets)))
+	mux.Handle("/logo/", http.FileServer(http.FS(assets)))
 	mux.HandleFunc("/", s.withAuth(s.handleIndex))
 	mux.HandleFunc("/overview", s.withAuth(s.handleOverview))
 	mux.HandleFunc("/events", s.withAuth(s.handleEvents))
