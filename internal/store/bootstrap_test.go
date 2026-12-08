@@ -316,4 +316,23 @@ func TestProvisionFreshAndRecovery(t *testing.T) {
 			t.Fatal("failed key write unexpectedly reported success")
 		}
 	})
+
+	t.Run("cancelled context prevents fresh provisioning", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := Open(filepath.Join(dir, "tailwatch.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		boot := validBootstrap("admin")
+		err = Provision(cancelled, db, dir, boot)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled provisioning error=%v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(masterKeyPath(dir)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("master key created after cancellation: %v", err)
+		}
+	})
 }

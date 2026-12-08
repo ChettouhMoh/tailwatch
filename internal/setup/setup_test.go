@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -141,4 +142,78 @@ func TestValidatePasswordRules(t *testing.T) {
 	if err := validatePassword("correct horse battery", "admin"); err != nil {
 		t.Fatalf("unexpected rejection: %v", err)
 	}
+}
+
+func TestSetupBootstrapCleanup(t *testing.T) {
+	password := "correct horse battery"
+
+	t.Run("successful restart removes bootstrap", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts.Restart = func(context.Context) error { return nil }
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(opts.BootstrapPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bootstrap was not removed: %v", err)
+		}
+	})
+
+	t.Run("failed restart preserves bootstrap", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, errOut := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts.Restart = func(context.Context) error { return errors.New("restart failed") }
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(opts.BootstrapPath); err != nil {
+			t.Fatalf("bootstrap was removed after failed restart: %v", err)
+		}
+		if !strings.Contains(errOut.String(), "could not restart service") {
+			t.Fatalf("restart warning missing: %q", errOut.String())
+		}
+	})
+
+	t.Run("no restart callback preserves bootstrap", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts.Restart = nil
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(opts.BootstrapPath); err != nil {
+			t.Fatalf("bootstrap was removed without restart callback: %v", err)
+		}
+	})
+
+	t.Run("cleanup failure warns", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, errOut := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts.Restart = func(context.Context) error {
+			if err := os.Remove(opts.BootstrapPath); err != nil {
+				return err
+			}
+			if err := os.Mkdir(opts.BootstrapPath, 0700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(opts.BootstrapPath, "block"), []byte("x"), 0600); err != nil {
+				return err
+			}
+			return nil
+		}
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(errOut.String(), "could not remove bootstrap credential") {
+			t.Fatalf("cleanup warning missing: %q", errOut.String())
+		}
+	})
 }

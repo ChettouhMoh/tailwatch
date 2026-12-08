@@ -142,6 +142,10 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Restart != nil {
 		if err := opts.Restart(ctx); err != nil {
 			fmt.Fprintf(opts.Streams.Err, "warning: could not restart service: %v\n", err)
+		} else if opts.BootstrapPath != "" {
+			if err := os.Remove(opts.BootstrapPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(opts.Streams.Err, "warning: could not remove bootstrap credential: %v\n", err)
+			}
 		}
 	}
 	printSummary(opts.Streams.Out, mode, bind, health)

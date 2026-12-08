@@ -93,7 +93,7 @@ func Provision(ctx context.Context, db *sql.DB, stateDir string, boot *Bootstrap
 	}
 
 	// Use a transaction to ensure atomicity of admin creation and key writing
-	tx, err := db.BeginTx(context.Background(), nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
