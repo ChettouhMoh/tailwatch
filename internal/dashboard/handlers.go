@@ -203,6 +203,8 @@ func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid trusted IP")
 		return
 	}
+	s.trustMu.Lock()
+	defer s.trustMu.Unlock()
 	if err := store.PutTrustConfig(r.Context(), s.db, in.TrustedUsers, in.TrustedDeviceIDs, ips); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist trust configuration")
 		return

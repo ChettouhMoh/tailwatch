@@ -35,6 +35,7 @@ type Server struct {
 	limiter    *loginLimiter
 	secure     bool
 	sessionTTL time.Duration
+	trustMu    sync.Mutex
 }
 
 // Options configures the dashboard server.

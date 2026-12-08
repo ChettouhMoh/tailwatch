@@ -3,12 +3,14 @@ package dashboard
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"tailwatch/internal/config"
@@ -269,5 +271,52 @@ func TestDashboardTrustPersistenceFailurePreservesSnapshot(t *testing.T) {
 	if len(snapshot.TrustedUsers) != 1 || snapshot.TrustedUsers[0] != "before" ||
 		len(snapshot.TrustedIPs) != 1 || snapshot.TrustedIPs[0].String() != "100.64.0.1" {
 		t.Fatalf("persistence failure changed trust=%+v", snapshot)
+	}
+}
+
+func TestConcurrentDashboardTrustUpdatesStayConsistent(t *testing.T) {
+	s, db := newServer(t)
+	start := make(chan struct{})
+	done := make(chan struct{})
+	const updates = 20
+	var wg sync.WaitGroup
+
+	wg.Add(updates)
+	for i := 0; i < updates; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			<-start
+			name := fmt.Sprintf("user-%d", i)
+			ip := fmt.Sprintf("100.64.%d.%d", i/250, i%250)
+			body := fmt.Sprintf(`{"trusted_users":[%q],"trusted_device_ids":["n-%d"],"trusted_ips":[%q]}`,
+				name, i, ip)
+			req, _ := http.NewRequest("POST", "/api/trust", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			s.apiTrust(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("update %d status=%d", i, rec.Code)
+			}
+		}()
+	}
+	close(start)
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	<-done
+
+	persisted, err := store.LoadTrustConfig(context.Background(), db, store.TrustConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := s.cfg.TrustSnapshot()
+	if len(persisted.TrustedUsers) != 1 || len(active.TrustedUsers) != 1 ||
+		len(persisted.TrustedDeviceIDs) != 1 || len(active.TrustedDeviceIDs) != 1 ||
+		len(persisted.TrustedIPs) != 1 || len(active.TrustedIPs) != 1 ||
+		persisted.TrustedUsers[0] != active.TrustedUsers[0] ||
+		persisted.TrustedDeviceIDs[0] != active.TrustedDeviceIDs[0] ||
+		persisted.TrustedIPs[0] != active.TrustedIPs[0] {
+		t.Fatalf("database and active trust diverged: persisted=%+v active=%+v", persisted, active)
 	}
 }
