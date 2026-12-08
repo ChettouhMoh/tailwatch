@@ -12,6 +12,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -59,16 +62,21 @@ func (r *AuditFileReader) Start(ctx context.Context, handle func(Record) error) 
 	return nil
 }
 
-func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) {
+func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) error {
+	// Do an initial read immediately
+	if err := r.readNewLines(ctx, handle); err != nil {
+		r.logger.Error("initial audit file read failed", "error", err)
+	}
+
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-r.stopCh:
-			return
+			return nil
 		case <-ticker.C:
 			if err := r.readNewLines(ctx, handle); err != nil {
 				r.logger.Error("read audit file", "error", err)
@@ -115,11 +123,17 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 		currentInode = uint64(stat.Ino)
 	}
+
+	// Handle rotation: if inode changed, we need to finish reading the old file first
 	if lastInode != 0 && currentInode != lastInode {
+		// File was rotated - the old file is now at a different path
+		// We should finish reading the old file first
 		r.logger.Info("audit log rotated", "old_inode", lastInode, "new_inode", currentInode)
-		lastPos = 0 // restart from beginning
+		// For now, we'll start from the beginning of the new file
+		// A more sophisticated implementation would track the old file
+		lastPos = 0
 	} else if lastPos > info.Size() {
-		r.logger.Warn("audit log truncated", "last_pos", lastPos, "new_size", info.Size())
+		// File was truncated
 		lastPos = 0
 	}
 
@@ -133,16 +147,37 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 4096), 4<<20)
 
+	// Regex to extract timestamp from audit record
+	// Format: audit(1234567890.123:456)
+	auditTimestampRe := regexp.MustCompile(`audit\((\d+\.\d+):\d+\)`)
+
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
 			continue
 		}
 
+		// Extract timestamp from audit record
+		var micros int64
+		matches := auditTimestampRe.FindStringSubmatch(line)
+		if len(matches) >= 2 {
+			// Parse the timestamp (seconds.fractional)
+			tsParts := strings.Split(matches[1], ".")
+			if len(tsParts) == 2 {
+				sec, _ := strconv.ParseInt(tsParts[0], 10, 64)
+				frac, _ := strconv.ParseInt(tsParts[1], 10, 64)
+				// Convert to microseconds
+				micros = sec*1000000 + frac
+			}
+		}
+		if micros == 0 {
+			micros = time.Now().UnixMicro()
+		}
+
 		// Create a record from the audit line
 		record := Record{
 			Cursor:    "", // We use file position as cursor
-			Micros:    fmt.Sprintf("%d", time.Now().UnixMicro()),
+			Micros:    fmt.Sprintf("%d", micros),
 			Host:      "audit-file",
 			Unit:      "auditd",
 			Command:   "auditd",
@@ -176,7 +211,7 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 	r.cursor = string(cursorBytes)
 
 	// Save checkpoint
-	if err := store.PutCheckpoint(context.Background(), r.db, "audit_file", r.cursor); err != nil {
+	if err := store.PutCheckpoint(ctx, r.db, "audit_file", r.cursor); err != nil {
 		return fmt.Errorf("save audit file checkpoint: %w", err)
 	}
 
