@@ -299,10 +299,45 @@ func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath strin
 	}
 	if ok {
 		state, err := decodeCheckpoint(raw)
-		if err != nil {
+		if err == nil {
+			return state, nil
+		}
+		// A raw cursor is from the pre-v4 implementation. The legacy JSON
+		// file carries Since/Recent/Pending, so it is the only safe migration source.
+		trimmed := raw
+		if len(trimmed) >= 1 && trimmed[0] == '{' {
 			return nil, err
 		}
-		return state, nil
+		legacy, migrationErr := loadStrictLegacyJournalMigration(statePath)
+		if migrationErr != nil {
+			return nil, fmt.Errorf("cannot migrate legacy SQLite journal cursor %q: %w", raw, migrationErr)
+		}
+		if legacy.Pending != nil {
+			next := *legacy
+			next.Cursor = legacy.Pending.Cursor
+			next.Recent = append([]string(nil), legacy.Recent...)
+			next.remember(legacy.Pending.Event.ID)
+			next.Pending = nil
+			serialized, marshalErr := marshalCheckpoint(&next)
+			if marshalErr != nil {
+				return nil, fmt.Errorf("serialize migrated legacy SQLite checkpoint: %w", marshalErr)
+			}
+			ev := store.FromEvent(legacy.Pending.Event)
+			if _, appendErr := store.Append(ctx, db, store.AppendTx{
+				Event: ev, CheckpointKind: "journal", Checkpoint: serialized,
+			}); appendErr != nil {
+				return nil, fmt.Errorf("migrate legacy SQLite cursor and pending event: %w", appendErr)
+			}
+			return &next, nil
+		}
+		serialized, marshalErr := marshalCheckpoint(legacy)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("serialize migrated legacy SQLite checkpoint: %w", marshalErr)
+		}
+		if putErr := store.PutCheckpoint(ctx, db, "journal", serialized); putErr != nil {
+			return nil, fmt.Errorf("persist migrated legacy SQLite checkpoint: %w", putErr)
+		}
+		return legacy, nil
 	}
 
 	state, err := loadLegacyJournalMigration(statePath)
@@ -351,6 +386,24 @@ func loadLegacyJournalMigration(statePath string) (*checkpoint, error) {
 	}
 	if err := validateCheckpointState(&state); err != nil {
 		return nil, err
+	}
+	return &state, nil
+}
+
+func loadStrictLegacyJournalMigration(statePath string) (*checkpoint, error) {
+	data, err := os.ReadFile(statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("legacy JSON journal state is missing; cannot safely migrate raw SQLite cursor")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read legacy JSON journal state: %w", err)
+	}
+	var state checkpoint
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("read legacy JSON journal state: %w", err)
+	}
+	if err := validateCheckpointState(&state); err != nil {
+		return nil, fmt.Errorf("invalid legacy JSON journal state: %w", err)
 	}
 	return &state, nil
 }

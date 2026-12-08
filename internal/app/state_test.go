@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -229,5 +230,96 @@ func TestSQLiteJournalMigrationJSONOnly(t *testing.T) {
 	decoded, err := decodeCheckpoint(raw)
 	if err != nil || decoded.Cursor != "cursor-456" {
 		t.Fatalf("persisted journal checkpoint=%q err=%v", raw, err)
+	}
+}
+
+func TestSQLiteRawCursorMigratesLegacyJSON(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tailwatch.db")
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE checkpoints (id INTEGER PRIMARY KEY CHECK (id=1), kind TEXT NOT NULL, data TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO checkpoints(id, kind, data) VALUES (1, 'journal', 'c7')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"since":123,"cursor":"legacy-c7","recent":["old"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadOrMigrateSQLiteJournal(context.Background(), db, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Since != 123 || state.Cursor != "legacy-c7" {
+		t.Fatalf("migrated raw cursor state=%+v", state)
+	}
+	raw, ok, err := store.GetCheckpoint(context.Background(), db, "journal")
+	if err != nil || !ok {
+		t.Fatalf("migrated checkpoint missing: ok=%v err=%v", ok, err)
+	}
+	if raw == "c7" {
+		t.Fatal("raw cursor remains authoritative")
+	}
+	serialized, err := decodeCheckpoint(raw)
+	if err != nil || serialized.Cursor != "legacy-c7" {
+		t.Fatalf("new serialized checkpoint=%q err=%v", raw, err)
+	}
+
+	restarted, err := loadOrMigrateSQLiteJournal(context.Background(), db, filepath.Join(dir, "missing.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Cursor != "legacy-c7" {
+		t.Fatalf("new checkpoint not authoritative: %+v", restarted)
+	}
+}
+
+func TestSQLiteRawCursorMissingOrCorruptLegacyJSONFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content *string
+	}{
+		{name: "missing"},
+		{name: "corrupt", content: func() *string { s := "{"; return &s }()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := store.Open(filepath.Join(dir, "tailwatch.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := store.PutCheckpoint(context.Background(), db, "journal", "c7"); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(dir, "state.json")
+			if tc.content != nil {
+				if err := os.WriteFile(statePath, []byte(*tc.content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := loadOrMigrateSQLiteJournal(context.Background(), db, statePath); err == nil {
+				t.Fatal("raw cursor migration unexpectedly succeeded")
+			}
+			raw, ok, err := store.GetCheckpoint(context.Background(), db, "journal")
+			if err != nil || !ok || raw != "c7" {
+				t.Fatalf("failed migration changed cursor: raw=%q ok=%v err=%v", raw, ok, err)
+			}
+		})
 	}
 }

@@ -81,6 +81,36 @@ func TestMigrationV4PreservesAndSeparatesCheckpoints(t *testing.T) {
 	}
 }
 
+func TestMigrationV4PreservesRawJournalCursor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v3.db")
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE checkpoints (id INTEGER PRIMARY KEY CHECK (id=1), kind TEXT NOT NULL, data TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO checkpoints(id, kind, data) VALUES (1, 'journal', 'c7')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cp, ok, err := GetCheckpoint(context.Background(), db, "journal")
+	if err != nil || !ok || cp != "c7" {
+		t.Fatalf("raw cursor migration: cp=%q ok=%v err=%v", cp, ok, err)
+	}
+}
+
 func TestAppendFailureDoesNotAdvanceCheckpoint(t *testing.T) {
 	ctx, db := newTestDB(t)
 	if err := db.Close(); err != nil {

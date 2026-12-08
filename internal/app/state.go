@@ -50,6 +50,10 @@ func validateCheckpointState(state *checkpoint) error {
 }
 
 func decodeCheckpoint(data string) (*checkpoint, error) {
+	trimmed := []byte(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("legacy raw journal cursor requires legacy JSON state migration")
+	}
 	var state checkpoint
 	if err := json.Unmarshal([]byte(data), &state); err != nil {
 		return nil, fmt.Errorf("read SQLite journal checkpoint: %w", err)
