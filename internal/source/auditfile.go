@@ -3,7 +3,7 @@
 package source
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,17 +24,49 @@ import (
 	"tailwatch/internal/store"
 )
 
+const auditMaxRecordSize = 4 << 20
+
+var (
+	ErrAuditRecordTooLarge = errors.New("audit record exceeds maximum size of 4 MiB")
+	auditTimestampRE       = regexp.MustCompile(`audit\(([^):]+):([^)]+)\)`)
+)
+
+type auditFileIdentity struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
+
+type auditFileCheckpoint struct {
+	Position int64  `json:"position"`
+	Device   uint64 `json:"device"`
+	Inode    uint64 `json:"inode"`
+	// Inode is retained for compatibility with checkpoints written before
+	// device identity was added.
+}
+
 type AuditFileReader struct {
-	path       string
-	db         *sql.DB
-	cursor     string // file position + inode for rotation detection
-	mu         sync.Mutex
-	logger     *slog.Logger
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	path   string
+	db     *sql.DB
+	logger *slog.Logger
+
+	mu       sync.Mutex
+	started  bool
+	stopped  bool
+	position int64
+	device   uint64
+	inode    uint64
+	cursor   string
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 func NewAuditFileReader(path string, db *sql.DB, logger *slog.Logger) *AuditFileReader {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &AuditFileReader{
 		path:   path,
 		db:     db,
@@ -42,41 +76,89 @@ func NewAuditFileReader(path string, db *sql.DB, logger *slog.Logger) *AuditFile
 }
 
 func (r *AuditFileReader) Start(ctx context.Context, handle func(Record) error) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.path == "" {
+		return errors.New("audit file path is required")
+	}
+	if r.db == nil {
+		return errors.New("audit file database is required")
+	}
+	if handle == nil {
+		return errors.New("audit file handler is required")
+	}
 
-	// Load saved cursor
+	r.mu.Lock()
+	if r.started {
+		r.mu.Unlock()
+		return errors.New("audit file reader has already started")
+	}
+	if r.stopped {
+		r.mu.Unlock()
+		return errors.New("audit file reader has stopped")
+	}
+	r.started = true
+	r.mu.Unlock()
+
 	cursorData, ok, err := store.GetCheckpoint(ctx, r.db, "audit_file")
 	if err != nil {
+		r.markStartFailure()
 		return fmt.Errorf("load audit file checkpoint: %w", err)
 	}
 	if ok {
+		var cp auditFileCheckpoint
+		if err := json.Unmarshal([]byte(cursorData), &cp); err != nil {
+			r.markStartFailure()
+			return fmt.Errorf("decode audit file checkpoint: %w", err)
+		}
+		r.mu.Lock()
+		r.position = cp.Position
+		r.device = cp.Device
+		r.inode = cp.Inode
 		r.cursor = cursorData
+		r.mu.Unlock()
+	}
+
+	file, err := os.Open(r.path)
+	if err != nil {
+		r.markStartFailure()
+		return fmt.Errorf("open audit file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		r.markStartFailure()
+		return fmt.Errorf("close audit file after initialization: %w", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	r.mu.Lock()
+	r.cancel = cancel
+	r.mu.Unlock()
+
+	if err := r.readNewLines(runCtx, handle); err != nil {
+		r.markStartFailure()
+		cancel()
+		return fmt.Errorf("initial audit file read failed: %w", err)
 	}
 
 	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		r.run(ctx, handle)
-	}()
+	go r.run(runCtx, handle)
 	return nil
 }
 
-func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) error {
-	// Do an initial read immediately
-	if err := r.readNewLines(ctx, handle); err != nil {
-		r.logger.Error("initial audit file read failed", "error", err)
-	}
+func (r *AuditFileReader) markStartFailure() {
+	r.mu.Lock()
+	r.started = false
+	r.mu.Unlock()
+}
 
+func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) {
+	defer r.wg.Done()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-r.stopCh:
-			return nil
+			return
 		case <-ticker.C:
 			if err := r.readNewLines(ctx, handle); err != nil {
 				r.logger.Error("read audit file", "error", err)
@@ -89,136 +171,284 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	file, err := os.Open(r.path)
+	current, err := os.Open(r.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil // file doesn't exist yet, not an error
+			return nil
 		}
 		return fmt.Errorf("open audit file: %w", err)
 	}
-	defer file.Close()
+	defer current.Close()
 
-	// Get file info for rotation detection
-	info, err := file.Stat()
+	info, err := current.Stat()
 	if err != nil {
 		return fmt.Errorf("stat audit file: %w", err)
 	}
-
-	// Parse cursor to get last position and inode
-	var lastPos int64
-	var lastInode uint64
-	if r.cursor != "" {
-		var cursorData struct {
-			Position int64  `json:"position"`
-			Inode    uint64 `json:"inode"`
-		}
-		if err := json.Unmarshal([]byte(r.cursor), &cursorData); err == nil {
-			lastPos = cursorData.Position
-			lastInode = cursorData.Inode
-		}
+	currentIdentity, ok := linuxAuditIdentity(info)
+	if !ok {
+		return errors.New("audit file identity is unavailable")
 	}
 
-	// Check for rotation (inode changed or file truncated)
-	var currentInode uint64
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		currentInode = uint64(stat.Ino)
-	}
-
-	// Handle rotation: if inode changed, we need to finish reading the old file first
-	if lastInode != 0 && currentInode != lastInode {
-		// File was rotated - the old file is now at a different path
-		// We should finish reading the old file first
-		r.logger.Info("audit log rotated", "old_inode", lastInode, "new_inode", currentInode)
-		// For now, we'll start from the beginning of the new file
-		// A more sophisticated implementation would track the old file
-		lastPos = 0
-	} else if lastPos > info.Size() {
-		// File was truncated
-		lastPos = 0
-	}
-
-	// Seek to last position
-	if lastPos > 0 {
-		if _, err := file.Seek(lastPos, io.SeekStart); err != nil {
-			return fmt.Errorf("seek audit file: %w", err)
+	if r.inode == 0 {
+		r.position = 0
+		r.device = currentIdentity.Device
+		r.inode = currentIdentity.Inode
+		if err := r.persistCheckpoint(ctx, r.position, r.device, r.inode); err != nil {
+			return err
 		}
+		if r.position > info.Size() {
+			r.position = 0
+		}
+		return r.readFile(ctx, current, info.Size(), r.device, r.inode, r.position, handle)
 	}
 
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 4096), 4<<20)
+	saved := auditFileIdentity{Device: r.device, Inode: r.inode}
+	if currentIdentity.Device != saved.Device || currentIdentity.Inode != saved.Inode {
+		r.logger.Info("audit log rotated", "old_device", saved.Device, "old_inode", saved.Inode,
+			"new_device", currentIdentity.Device, "new_inode", currentIdentity.Inode)
 
-	// Regex to extract timestamp from audit record
-	// Format: audit(1234567890.123:456)
-	auditTimestampRe := regexp.MustCompile(`audit\((\d+\.\d+):\d+\)`)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
+		oldFile, oldInfo, found, err := r.findIdentity(saved)
+		if err != nil {
+			return err
 		}
-
-		// Extract timestamp from audit record
-		var micros int64
-		matches := auditTimestampRe.FindStringSubmatch(line)
-		if len(matches) >= 2 {
-			// Parse the timestamp (seconds.fractional)
-			tsParts := strings.Split(matches[1], ".")
-			if len(tsParts) == 2 {
-				sec, _ := strconv.ParseInt(tsParts[0], 10, 64)
-				frac, _ := strconv.ParseInt(tsParts[1], 10, 64)
-				// Convert to microseconds
-				micros = sec*1000000 + frac
+		if found {
+			defer oldFile.Close()
+			position := r.position
+			exhausted, err := r.readFile(ctx, oldFile, oldInfo.Size(), saved.Device, saved.Inode, position, handle)
+			if err != nil {
+				return err
+			}
+			if !exhausted {
+				return nil
+			}
+			if err := r.persistCheckpoint(ctx, 0, currentIdentity.Device, currentIdentity.Inode); err != nil {
+				return err
+			}
+		} else {
+			r.logger.Warn("audit log continuity warning: saved inode not found; resuming at beginning of current file",
+				"old_device", saved.Device, "old_inode", saved.Inode, "path", r.path)
+			if err := r.persistCheckpoint(ctx, 0, currentIdentity.Device, currentIdentity.Inode); err != nil {
+				return err
 			}
 		}
-		if micros == 0 {
-			micros = time.Now().UnixMicro()
-		}
+	}
 
-		// Create a record from the audit line
-		record := Record{
-			Cursor:    "", // We use file position as cursor
-			Micros:    fmt.Sprintf("%d", micros),
-			Host:      "audit-file",
-			Unit:      "auditd",
-			Command:   "auditd",
-			UID:       "0",
-			Transport: "audit",
-			Message:   json.RawMessage(fmt.Sprintf("%q", line)),
-		}
-
-		if err := handle(record); err != nil {
+	currentInfo, err := current.Stat()
+	if err != nil {
+		return fmt.Errorf("stat current audit file: %w", err)
+	}
+	if r.position > currentInfo.Size() {
+		r.logger.Warn("audit log copytruncate detected", "old_position", r.position, "new_size", currentInfo.Size(), "path", r.path)
+		if err := r.persistCheckpoint(ctx, 0, r.device, r.inode); err != nil {
 			return err
 		}
 	}
+	_, err = r.readFile(ctx, current, currentInfo.Size(), r.device, r.inode, r.position, handle)
+	return err
+}
 
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan audit file: %w", err)
+func linuxAuditIdentity(info os.FileInfo) (auditFileIdentity, bool) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return auditFileIdentity{}, false
+	}
+	return auditFileIdentity{Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}, true
+}
+
+func (r *AuditFileReader) findIdentity(identity auditFileIdentity) (*os.File, os.FileInfo, bool, error) {
+	paths := []string{r.path}
+	siblings, err := filepath.Glob(r.path + ".*")
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("search rotated audit files: %w", err)
+	}
+	paths = append(paths, siblings...)
+	for _, path := range paths {
+		file, err := os.Open(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			continue
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			continue
+		}
+		found, ok := linuxAuditIdentity(info)
+		if ok && found.Inode == identity.Inode &&
+			(identity.Device == 0 || found.Device == identity.Device) {
+			return file, info, true, nil
+		}
+		file.Close()
+	}
+	return nil, nil, false, nil
+}
+
+func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int64, device, inode uint64, position int64, handle func(Record) error) (bool, error) {
+	if position > size {
+		r.logger.Warn("audit log copytruncate detected", "old_position", position, "new_size", size)
+		position = 0
+		if err := r.persistCheckpoint(ctx, 0, device, inode); err != nil {
+			return false, err
+		}
 	}
 
-	// Save new cursor
-	newPos, _ := file.Seek(0, io.SeekCurrent)
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		currentInode = uint64(stat.Ino)
-	}
-	cursorData := struct {
-		Position int64  `json:"position"`
-		Inode    uint64 `json:"inode"`
-	}{
-		Position: newPos,
-		Inode:    currentInode,
-	}
-	cursorBytes, _ := json.Marshal(cursorData)
-	r.cursor = string(cursorBytes)
+	pending := make([]byte, 0, 4096)
+	scan := position
+	buf := make([]byte, 32<<10)
 
-	// Save checkpoint
-	if err := store.PutCheckpoint(ctx, r.db, "audit_file", r.cursor); err != nil {
+	for scan < size {
+		chunkStart := scan
+		n, err := file.ReadAt(buf, scan)
+		if n > 0 {
+			scan += int64(n)
+			chunk := buf[:n]
+			absolute := chunkStart
+
+			for len(chunk) > 0 {
+				newline := bytes.IndexByte(chunk, '\n')
+				if newline >= 0 {
+					linePart := chunk[:newline]
+					if len(pending)+len(linePart) > auditMaxRecordSize {
+						return false, fmt.Errorf("%w: line at byte %d", ErrAuditRecordTooLarge, absolute)
+					}
+					pending = append(pending, linePart...)
+					line := append([]byte(nil), pending...)
+					pending = pending[:0]
+					lineEnd := absolute + int64(newline) + 1
+
+					if len(bytes.TrimSpace(line)) == 0 {
+						if err := r.persistCheckpoint(ctx, lineEnd, device, inode); err != nil {
+							return false, err
+						}
+					} else {
+						micros, serial, err := parseAuditTimestamp(string(line))
+						if err != nil {
+							return false, fmt.Errorf("parse audit record at byte %d: %w", lineEnd-int64(len(line))-1, err)
+						}
+						message, err := json.Marshal(string(line))
+						if err != nil {
+							return false, fmt.Errorf("encode audit record at byte %d: %w", lineEnd-int64(len(line))-1, err)
+						}
+						record := Record{
+							Cursor:    serial,
+							Micros:    strconv.FormatInt(micros, 10),
+							Host:      "audit-file",
+							Unit:      "auditd",
+							Command:   "auditd",
+							UID:       "0",
+							Transport: "audit",
+							Message:   json.RawMessage(message),
+						}
+						if err := handle(record); err != nil {
+							return false, fmt.Errorf("handle audit record at byte %d: %w", lineEnd-int64(len(line))-1, err)
+						}
+						if err := r.persistCheckpoint(ctx, lineEnd, device, inode); err != nil {
+							return false, err
+						}
+					}
+
+					consumed := newline + 1
+					chunk = chunk[consumed:]
+					absolute += int64(consumed)
+					continue
+				}
+
+				if len(pending)+len(chunk) > auditMaxRecordSize {
+					return false, fmt.Errorf("%w: line at byte %d", ErrAuditRecordTooLarge, absolute)
+				}
+				pending = append(pending, chunk...)
+				absolute += int64(len(chunk))
+				chunk = nil
+			}
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, fmt.Errorf("read audit file bytes: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return len(pending) == 0, nil
+}
+
+func (r *AuditFileReader) persistCheckpoint(ctx context.Context, position int64, device, inode uint64) error {
+	cp := auditFileCheckpoint{Position: position, Device: device, Inode: inode}
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return fmt.Errorf("encode audit file checkpoint: %w", err)
+	}
+	cursor := string(data)
+	if err := store.PutCheckpoint(ctx, r.db, "audit_file", cursor); err != nil {
 		return fmt.Errorf("save audit file checkpoint: %w", err)
 	}
-
+	r.position = position
+	r.device = device
+	r.inode = inode
+	r.cursor = cursor
 	return nil
 }
 
 func (r *AuditFileReader) Stop() {
-	close(r.stopCh)
+	r.stopOnce.Do(func() {
+		r.mu.Lock()
+		r.stopped = true
+		cancel := r.cancel
+		r.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		select {
+		case <-r.stopCh:
+		default:
+			close(r.stopCh)
+		}
+	})
 	r.wg.Wait()
+}
+
+// parseAuditTimestamp extracts the epoch and serial, and converts the epoch
+// fraction to Unix microseconds. Fractions with 3 digits are milliseconds,
+// 6 digits are microseconds, and more precision is truncated to microseconds.
+func parseAuditTimestamp(line string) (micros int64, serial string, err error) {
+	match := auditTimestampRE.FindStringSubmatch(line)
+	if match == nil {
+		return 0, "", errors.New("missing audit timestamp identifier")
+	}
+	epoch := match[1]
+	serialValue := match[2]
+	serial = epoch + ":" + serialValue
+
+	parts := strings.Split(epoch, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, "", fmt.Errorf("malformed audit timestamp %q", epoch)
+	}
+	for _, ch := range parts[0] + parts[1] {
+		if ch < '0' || ch > '9' {
+			return 0, "", fmt.Errorf("malformed audit timestamp %q", epoch)
+		}
+	}
+	seconds, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || seconds < 0 {
+		return 0, "", fmt.Errorf("malformed audit timestamp seconds %q", parts[0])
+	}
+
+	fraction := parts[1]
+	microDigits := fraction
+	switch {
+	case len(microDigits) < 6:
+		microDigits += strings.Repeat("0", 6-len(microDigits))
+	case len(microDigits) > 6:
+		microDigits = microDigits[:6]
+	}
+	microsFraction, err := strconv.ParseInt(microDigits, 10, 32)
+	if err != nil {
+		return 0, "", fmt.Errorf("malformed audit timestamp fraction %q", fraction)
+	}
+	if seconds > math.MaxInt64/1_000_000 {
+		return 0, "", fmt.Errorf("audit timestamp out of range")
+	}
+	micros = seconds*1_000_000 + microsFraction
+	return micros, serial, nil
 }

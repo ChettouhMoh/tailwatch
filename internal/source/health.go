@@ -24,23 +24,23 @@ const (
 // JSON and reports what is actually observable, not merely that the process is
 // running.
 type Health struct {
-	Mode            Mode         `json:"mode"`
+	Mode            Mode               `json:"mode"`
 	TailscaleSource TailscaleSubSource `json:"tailscale_source"`
-	AuditSource     AuditSource  `json:"audit_source"`
-	UpdatedAt       time.Time    `json:"updated_at"`
+	AuditSource     AuditSource        `json:"audit_source"`
+	UpdatedAt       time.Time          `json:"updated_at"`
 
-	JournalReadable    bool     `json:"journal_readable"`
-	JournalError       string   `json:"journal_error,omitempty"`
-	OpenSSHSource      bool     `json:"openssh_source"`
-	TailscaleInstalled bool     `json:"tailscale_installed"`
-	TailscaleSSH       bool     `json:"tailscale_ssh"`
-	AuditAvailable     bool     `json:"audit_available"`
-	AuditDetail        string   `json:"audit_detail,omitempty"`
-	IdentityResolver   bool     `json:"identity_resolver"`
+	JournalReadable    bool       `json:"journal_readable"`
+	JournalError       string     `json:"journal_error,omitempty"`
+	OpenSSHSource      bool       `json:"openssh_source"`
+	TailscaleInstalled bool       `json:"tailscale_installed"`
+	TailscaleSSH       bool       `json:"tailscale_ssh"`
+	AuditAvailable     bool       `json:"audit_available"`
+	AuditDetail        string     `json:"audit_detail,omitempty"`
+	IdentityResolver   bool       `json:"identity_resolver"`
 	LastEventAt        *time.Time `json:"last_event_at,omitempty"`
-	Events24h          int      `json:"events_24h"`
-	FormatDrift        bool     `json:"format_drift"`
-	Notes              []string `json:"notes,omitempty"`
+	Events24h          int        `json:"events_24h"`
+	FormatDrift        bool       `json:"format_drift"`
+	Notes              []string   `json:"notes,omitempty"`
 }
 
 // Detect probes the host and returns collector health plus the resolved
@@ -48,7 +48,8 @@ type Health struct {
 func Detect(ctx context.Context, mode Mode, tailscaleBinary string) (Health, TailscaleSubSource, AuditSource) {
 	h := Health{Mode: mode, TailscaleSource: SubAudit, UpdatedAt: time.Now().UTC()}
 
-	// Probe journal readability independently
+	// Probe each source independently. In particular, audit transport
+	// availability must not depend on whether OpenSSH is readable.
 	h.JournalReadable = probeJournal(ctx, "_COMM=sshd")
 	if !h.JournalReadable {
 		h.Notes = append(h.Notes, "systemd journal is not readable; SSH monitoring will not receive events")
@@ -61,21 +62,16 @@ func Detect(ctx context.Context, mode Mode, tailscaleBinary string) (Health, Tai
 		h.TailscaleSSH = probeTailscaleSSH(ctx, tailscaleBinary)
 	}
 
-	// Probe audit sources independently
-	switch {
-	case h.JournalReadable && probeJournal(ctx, "_TRANSPORT=audit"):
-		h.AuditAvailable = true
-		h.TailscaleSource = SubAudit
-		h.AuditSource = AuditSourceJournal
+	auditJournalAvailable := probeJournal(ctx, "_TRANSPORT=audit")
+	auditFileAvailable := fileReadable("/var/log/audit/audit.log")
+	h.TailscaleSource, h.AuditSource = selectAuditSource(auditJournalAvailable, auditFileAvailable)
+	h.AuditAvailable = auditJournalAvailable || auditFileAvailable
+	switch h.AuditSource {
+	case AuditSourceJournal:
 		h.AuditDetail = "kernel audit records available via journald (_TRANSPORT=audit)"
-	case fileReadable("/var/log/audit/audit.log"):
-		h.AuditAvailable = true
-		h.TailscaleSource = SubAudit
-		h.AuditSource = AuditSourceFile
+	case AuditSourceFile:
 		h.AuditDetail = "auditd log readable at /var/log/audit/audit.log"
 	default:
-		h.TailscaleSource = SubLegacy
-		h.AuditSource = AuditSourceLegacy
 		h.AuditDetail = "kernel audit source unavailable; using legacy tailscaled diagnostics"
 		h.Notes = append(h.Notes, "Tailscale SSH uses the version-sensitive diagnostic log parser; audit events are not available")
 	}
@@ -83,6 +79,17 @@ func Detect(ctx context.Context, mode Mode, tailscaleBinary string) (Health, Tai
 		h.Notes = append(h.Notes, "Tailscale is not installed; Tailscale SSH monitoring cannot receive events")
 	}
 	return h, h.TailscaleSource, h.AuditSource
+}
+
+func selectAuditSource(auditJournalAvailable, auditFileAvailable bool) (TailscaleSubSource, AuditSource) {
+	switch {
+	case auditJournalAvailable:
+		return SubAudit, AuditSourceJournal
+	case auditFileAvailable:
+		return SubAudit, AuditSourceFile
+	default:
+		return SubLegacy, AuditSourceLegacy
+	}
 }
 
 func probeJournal(ctx context.Context, match string) bool {
