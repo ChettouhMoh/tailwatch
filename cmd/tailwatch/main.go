@@ -219,34 +219,57 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 
 	mode := source.ModeOpenSSH
 	sub := source.SubAudit
+	auditSource := source.AuditSourceJournal
 	if cfg.Monitor.Mode == "tailscale" {
 		mode = source.ModeTailscale
-		_, sub = source.Detect(ctx, mode, cfg.Tailscale.Binary)
+		_, sub, auditSource = source.Detect(ctx, mode, cfg.Tailscale.Binary)
 	}
-	logger.Info("tailwatch started", "mode", mode, "dashboard", cfg.Dashboard.Bind, "db", dbFile)
+	logger.Info("tailwatch started", "mode", mode, "sub", sub, "audit_source", auditSource, "dashboard", cfg.Dashboard.Bind, "db", dbFile)
 
-	// Start audit file reader if it's the selected source for Tailscale SSH
 	var auditFileReader *source.AuditFileReader
-	if mode == source.ModeTailscale && sub == source.SubAudit {
-		// Check if audit file is the selected source (not just journald audit)
-		health, _ := source.Detect(ctx, mode, cfg.Tailscale.Binary)
-		if health.AuditAvailable && health.AuditDetail == "auditd log readable at /var/log/audit/audit.log" {
-			auditFileReader = source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
-			if err := auditFileReader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) }); err != nil {
-				logger.Warn("failed to start audit file reader", "error", err)
-			}
-		}
-	}
 
-	if err := daemon.FollowMode(ctx, mode, sub, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
-		logger.Warn("collector stopped", "error", err)
+	// Select and start the appropriate collector based on the detected source
+	switch {
+	case mode == source.ModeTailscale && auditSource == source.AuditSourceFile:
+		// Tailscale SSH with audit file source - start AuditFileReader only
+		logger.Info("starting audit file reader", "path", "/var/log/audit/audit.log")
+		auditFileReader = source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
+		if err := auditFileReader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) }); err != nil {
+			return fmt.Errorf("failed to start audit file reader: %w", err)
+		}
+		// Keep the service alive while the audit file reader runs
+		<-ctx.Done()
+		if auditFileReader != nil {
+			auditFileReader.Stop()
+		}
+		return ctx.Err()
+
+	case mode == source.ModeTailscale && auditSource == source.AuditSourceJournal:
+		// Tailscale SSH with journal audit records
+		sub = source.SubAudit
+		logger.Info("starting journal collector for Tailscale SSH audit records")
+		if err := daemon.FollowMode(ctx, mode, source.SubAudit, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("collector stopped", "error", err)
+		}
+		return ctx.Err()
+
+	case mode == source.ModeTailscale && auditSource == source.AuditSourceLegacy:
+		// Tailscale SSH with legacy diagnostic parser
+		sub = source.SubLegacy
+		logger.Info("starting journal collector for Tailscale SSH legacy diagnostics")
+		if err := daemon.FollowMode(ctx, mode, source.SubLegacy, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("collector stopped", "error", err)
+		}
+		return ctx.Err()
+
+	default:
+		// Standard OpenSSH (Mode A and B) - use legacy journal collector
+		logger.Info("starting journal collector for OpenSSH")
+		if err := daemon.FollowMode(ctx, mode, sub, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("collector stopped", "error", err)
+		}
+		return ctx.Err()
 	}
-	
-	// Stop audit file reader if it was started
-	if auditFileReader != nil {
-		auditFileReader.Stop()
-	}
-	return ctx.Err()
 }
 
 func startHTTP(cfg *config.Config, h http.Handler) (*http.Server, error) {
@@ -298,7 +321,7 @@ func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
 
 func healthLoop(ctx context.Context, db *sql.DB, binary, mode string) {
 	record := func() {
-		h, _ := source.Detect(ctx, source.Mode(mode), binary)
+		h, _, _ := source.Detect(ctx, source.Mode(mode), binary)
 		if data, err := json.Marshal(h); err == nil {
 			store.PutHealth(ctx, db, string(data))
 		}
