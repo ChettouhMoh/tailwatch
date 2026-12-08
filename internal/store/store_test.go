@@ -38,8 +38,61 @@ func TestMigrationsAndVersion(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 3 {
-		t.Fatalf("expected schema version 3, got %d", v)
+	if v != 4 {
+		t.Fatalf("expected schema version 4, got %d", v)
+	}
+}
+
+func TestMigrationV4PreservesAndSeparatesCheckpoints(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v3.db")
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE checkpoints (id INTEGER PRIMARY KEY CHECK (id=1), kind TEXT NOT NULL, data TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO checkpoints(id, kind, data) VALUES (1, 'journal', '{"cursor":"old"}')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cp, ok, err := GetCheckpoint(context.Background(), db, "journal")
+	if err != nil || !ok || cp != `{"cursor":"old"}` {
+		t.Fatalf("journal migration: cp=%q ok=%v err=%v", cp, ok, err)
+	}
+	if err := PutCheckpoint(context.Background(), db, "audit_file", `{"inode":123}`); err != nil {
+		t.Fatal(err)
+	}
+	journal, _, _ := GetCheckpoint(context.Background(), db, "journal")
+	audit, _, _ := GetCheckpoint(context.Background(), db, "audit_file")
+	if journal != `{"cursor":"old"}` || audit != `{"inode":123}` {
+		t.Fatalf("checkpoints diverged: journal=%q audit=%q", journal, audit)
+	}
+}
+
+func TestAppendFailureDoesNotAdvanceCheckpoint(t *testing.T) {
+	ctx, db := newTestDB(t)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := Append(ctx, db, AppendTx{
+		Event:          sampleEvent("failed", time.Now()),
+		CheckpointKind: "journal",
+		Checkpoint:     `{"since":123,"cursor":"c1","recent":["failed"]}`,
+	})
+	if err == nil || inserted {
+		t.Fatalf("closed database append: inserted=%v err=%v", inserted, err)
 	}
 }
 
@@ -47,12 +100,12 @@ func TestAppendDeduplicatesAndAdvancesCheckpoint(t *testing.T) {
 	ctx, db := newTestDB(t)
 	now := time.Now().UTC()
 
-	inserted, err := Append(ctx, db, AppendTx{Event: sampleEvent("e1", now), Checkpoint: `{"cursor":"c1"}`})
+	inserted, err := Append(ctx, db, AppendTx{Event: sampleEvent("e1", now), CheckpointKind: "journal", Checkpoint: `{"cursor":"c1"}`})
 	if err != nil || !inserted {
 		t.Fatalf("first append inserted=%v err=%v", inserted, err)
 	}
 	// Duplicate id must not insert a second row or outbox entry.
-	inserted, err = Append(ctx, db, AppendTx{Event: sampleEvent("e1", now), Checkpoint: `{"cursor":"c2"}`})
+	inserted, err = Append(ctx, db, AppendTx{Event: sampleEvent("e1", now), CheckpointKind: "journal", Checkpoint: `{"cursor":"c2"}`})
 	if err != nil || inserted {
 		t.Fatalf("duplicate inserted=%v err=%v", inserted, err)
 	}

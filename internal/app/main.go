@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
+	"os"
 	"slices"
 	"time"
 
@@ -21,13 +23,13 @@ import (
 )
 
 type App struct {
-	cfg        *config.Config
-	logger     *slog.Logger
-	resolve    func(context.Context, netip.Addr) (*tailscale.Device, error)
-	notify     func(context.Context, events.Event) error
-	persist    func(context.Context, events.Event) error
-	deliveryW  *store.DeliveryWorker
-	db         *sql.DB
+	cfg       *config.Config
+	logger    *slog.Logger
+	resolve   func(context.Context, netip.Addr) (*tailscale.Device, error)
+	notify    func(context.Context, events.Event) error
+	persist   func(context.Context, events.Event) error
+	deliveryW *store.DeliveryWorker
+	db        *sql.DB
 }
 
 // SetPersist registers an optional history sink invoked after an event is
@@ -130,7 +132,21 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 	}
 	if session == nil || slices.Contains(s.state.Recent, session.ID) {
 		// Limit writes for ordinary daemon chatter. Re-reading these entries is harmless.
-		if s.statePath != "" && time.Since(s.lastSave) >= time.Minute {
+		if s.app.db != nil && time.Since(s.lastSave) >= time.Minute {
+			next := *s.state
+			next.Cursor = record.Cursor
+			serialized, err := marshalCheckpoint(&next)
+			if err != nil {
+				return fmt.Errorf("serialize journal checkpoint: %w", err)
+			}
+			if err := store.PutCheckpoint(ctx, s.app.db, "journal", serialized); err != nil {
+				return fmt.Errorf("checkpoint journal cursor: %w", err)
+			}
+			s.state.Cursor = record.Cursor
+			s.lastSave = time.Now()
+			return nil
+		}
+		if s.app.db == nil && s.statePath != "" && time.Since(s.lastSave) >= time.Minute {
 			s.lastSave = time.Now()
 			s.state.Cursor = record.Cursor
 			return s.state.save(s.statePath)
@@ -141,12 +157,29 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 	if err != nil {
 		return err
 	}
-	// Persist the event atomically with outbox entry and checkpoint
 	if s.app.persist != nil {
 		ev := store.FromEvent(event)
-		if _, err := store.Append(ctx, s.app.db, store.AppendTx{Event: ev, Checkpoint: record.Cursor}); err != nil {
+		next := *s.state
+		next.Cursor = record.Cursor
+		next.Recent = append([]string(nil), s.state.Recent...)
+		next.Pending = nil
+		next.remember(event.ID)
+		serialized, err := marshalCheckpoint(&next)
+		if err != nil {
+			return fmt.Errorf("serialize journal checkpoint: %w", err)
+		}
+		if _, err := store.Append(ctx, s.app.db, store.AppendTx{
+			Event: ev, CheckpointKind: "journal", Checkpoint: serialized,
+		}); err != nil {
 			return fmt.Errorf("append event: %w", err)
 		}
+		s.state.Cursor = next.Cursor
+		s.state.Recent = next.Recent
+		s.state.Pending = nil
+		s.delivered++
+		s.lastSave = time.Now()
+		s.app.logger.Debug("processed SSH session", "session", event.ID, "classification", event.TrustClassification)
+		return nil
 	}
 	s.state.Pending = &pendingEvent{Cursor: record.Cursor, Event: event}
 	if s.statePath != "" {
@@ -237,16 +270,87 @@ func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer
 		return err
 	}
 	defer lock.Close()
-	state, err := loadCheckpoint(statePath)
-	if err != nil {
-		return fmt.Errorf("open journal state: %w", err)
-	}
-	if state.Pending != nil {
-		if err := a.finishPending(ctx, state, statePath); err != nil {
+	var state *checkpoint
+	if a.db != nil {
+		state, err = loadOrMigrateSQLiteJournal(ctx, a.db, statePath)
+		if err != nil {
 			return err
+		}
+	} else {
+		state, err = loadCheckpoint(statePath)
+		if err != nil {
+			return fmt.Errorf("open journal state: %w", err)
+		}
+		if state.Pending != nil {
+			if err := a.finishPending(ctx, state, statePath); err != nil {
+				return err
+			}
 		}
 	}
 	a.logger.Info("watching the journal for SSH logins", "state", statePath, "resuming", state.Cursor != "")
 	stream := stream{app: a, state: state, statePath: statePath, lastSave: time.Now()}
 	return follow(ctx, state.Since, state.Cursor, stderr, func(r source.Record) error { return stream.handle(ctx, r) })
+}
+
+func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath string) (*checkpoint, error) {
+	raw, ok, err := store.GetCheckpoint(ctx, db, "journal")
+	if err != nil {
+		return nil, fmt.Errorf("load SQLite journal checkpoint: %w", err)
+	}
+	if ok {
+		state, err := decodeCheckpoint(raw)
+		if err != nil {
+			return nil, err
+		}
+		return state, nil
+	}
+
+	state, err := loadLegacyJournalMigration(statePath)
+	if err != nil {
+		return nil, err
+	}
+	if state.Pending != nil {
+		next := *state
+		next.Cursor = state.Pending.Cursor
+		next.Recent = append([]string(nil), state.Recent...)
+		next.remember(state.Pending.Event.ID)
+		next.Pending = nil
+		serialized, err := marshalCheckpoint(&next)
+		if err != nil {
+			return nil, fmt.Errorf("serialize migrated journal checkpoint: %w", err)
+		}
+		ev := store.FromEvent(state.Pending.Event)
+		if _, err := store.Append(ctx, db, store.AppendTx{
+			Event: ev, CheckpointKind: "journal", Checkpoint: serialized,
+		}); err != nil {
+			return nil, fmt.Errorf("migrate pending journal event: %w", err)
+		}
+		return &next, nil
+	}
+	serialized, err := marshalCheckpoint(state)
+	if err != nil {
+		return nil, fmt.Errorf("serialize journal checkpoint: %w", err)
+	}
+	if err := store.PutCheckpoint(ctx, db, "journal", serialized); err != nil {
+		return nil, fmt.Errorf("persist initial journal checkpoint: %w", err)
+	}
+	return state, nil
+}
+
+func loadLegacyJournalMigration(statePath string) (*checkpoint, error) {
+	data, err := os.ReadFile(statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return &checkpoint{Since: time.Now().Unix()}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read legacy journal checkpoint: %w", err)
+	}
+	var state checkpoint
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("read legacy journal checkpoint: %w", err)
+	}
+	if err := validateCheckpointState(&state); err != nil {
+		return nil, err
+	}
+	return &state, nil
 }

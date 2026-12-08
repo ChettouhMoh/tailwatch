@@ -14,6 +14,7 @@ import (
 	"tailwatch/internal/config"
 	"tailwatch/internal/events"
 	"tailwatch/internal/source"
+	"tailwatch/internal/store"
 	"tailwatch/internal/tailscale"
 )
 
@@ -136,5 +137,97 @@ func TestOpenSSHPeerEnrichment(t *testing.T) {
 		if err != nil || plain.PeerLogin != "" || plain.TailscaleDeviceID != "" || calls != 1 {
 			t.Fatalf("unexpected public/LAN attribution: %+v %v", plain, err)
 		}
+	}
+}
+
+func TestSQLiteJournalCheckpointMigration(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "tailwatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	statePath := filepath.Join(dir, "state.json")
+	legacy := `{"since":123,"cursor":"legacy-cursor","recent":["old-session"],"pending":{"cursor":"pending-cursor","event":{"id":"pending-session","event_type":"SSH_SESSION_STARTED","severity":"NORMAL","ssh_username":"ops","ssh_server":"tailscale"}}}`
+	if err := os.WriteFile(statePath, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	state, err := loadOrMigrateSQLiteJournal(ctx, db, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Since != 123 || state.Cursor != "pending-cursor" ||
+		len(state.Recent) != 2 || state.Recent[1] != "pending-session" || state.Pending != nil {
+		t.Fatalf("migrated state=%+v", state)
+	}
+	raw, ok, err := store.GetCheckpoint(ctx, db, "journal")
+	if err != nil || !ok {
+		t.Fatalf("checkpoint missing: ok=%v err=%v", ok, err)
+	}
+	sqlState, err := decodeCheckpoint(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sqlState.Cursor != "pending-cursor" || sqlState.Pending != nil {
+		t.Fatalf("SQLite checkpoint=%+v", sqlState)
+	}
+	var eventCount, outboxCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&eventCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&outboxCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventCount != 1 || outboxCount != 1 {
+		t.Fatalf("pending migration counts: events=%d outbox=%d", eventCount, outboxCount)
+	}
+
+	// A second startup uses SQLite and ignores stale legacy pending state.
+	stale := `{"since":999,"cursor":"stale","recent":["stale"],"pending":{"cursor":"stale-pending","event":{"id":"stale-pending","event_type":"SSH_SESSION_STARTED","severity":"NORMAL","ssh_username":"ops","ssh_server":"tailscale"}}}`
+	if err := os.WriteFile(statePath, []byte(stale), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := loadOrMigrateSQLiteJournal(ctx, db, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Cursor != "pending-cursor" || restarted.Since != 123 {
+		t.Fatalf("SQLite did not win: %+v", restarted)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&eventCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventCount != 1 {
+		t.Fatalf("stale pending replayed: events=%d", eventCount)
+	}
+}
+
+func TestSQLiteJournalMigrationJSONOnly(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "tailwatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"since":456,"cursor":"cursor-456","recent":["a","b"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadOrMigrateSQLiteJournal(context.Background(), db, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Since != 456 || state.Cursor != "cursor-456" ||
+		len(state.Recent) != 2 || state.Recent[0] != "a" {
+		t.Fatalf("JSON migration state=%+v", state)
+	}
+	raw, ok, err := store.GetCheckpoint(context.Background(), db, "journal")
+	if err != nil || !ok {
+		t.Fatalf("journal checkpoint not persisted: ok=%v err=%v", ok, err)
+	}
+	decoded, err := decodeCheckpoint(raw)
+	if err != nil || decoded.Cursor != "cursor-456" {
+		t.Fatalf("persisted journal checkpoint=%q err=%v", raw, err)
 	}
 }

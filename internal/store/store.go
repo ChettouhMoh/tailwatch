@@ -23,6 +23,7 @@ var migrations = []migration{
 	{version: 1, stmt: schemaV1},
 	{version: 2, stmt: schemaV2},
 	{version: 3, stmt: schemaV3},
+	{version: 4, stmt: schemaV4},
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies any
@@ -152,6 +153,17 @@ ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox ADD COLUMN claimed_by TEXT NOT NULL DEFAULT '';
 ALTER TABLE outbox ADD COLUMN claim_until INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_outbox_claim ON outbox(delivered, next_attempt_at, claim_until);
+`
+
+const schemaV4 = `
+ALTER TABLE checkpoints RENAME TO checkpoints_v3;
+CREATE TABLE checkpoints (
+	kind TEXT PRIMARY KEY,
+	data TEXT NOT NULL
+);
+INSERT OR IGNORE INTO checkpoints(kind, data)
+SELECT kind, data FROM checkpoints_v3;
+DROP TABLE checkpoints_v3;
 `
 
 // ErrNoAdmin indicates the dashboard administrator has not been created yet.

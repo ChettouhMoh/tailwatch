@@ -31,8 +31,9 @@ type Event struct {
 // entry, and the source checkpoint all commit together so a crash can never
 // advance the cursor past an event that was not persisted.
 type AppendTx struct {
-	Event      Event
-	Checkpoint string // opaque checkpoint blob; empty to leave unchanged
+	Event          Event
+	CheckpointKind string
+	Checkpoint     string // opaque checkpoint blob; empty to leave unchanged
 }
 
 // Append atomically stores an event, enqueues it for delivery, and advances the
@@ -68,10 +69,14 @@ func Append(ctx context.Context, db *sql.DB, a AppendTx) (bool, error) {
 		}
 	}
 	if a.Checkpoint != "" {
+		kind := a.CheckpointKind
+		if kind == "" {
+			kind = "journal"
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO checkpoints (id, kind, data) VALUES (1, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, data = excluded.data`,
-			"journal", a.Checkpoint); err != nil {
+			INSERT INTO checkpoints (kind, data) VALUES (?, ?)
+			ON CONFLICT(kind) DO UPDATE SET data = excluded.data`,
+			kind, a.Checkpoint); err != nil {
 			return false, err
 		}
 	}

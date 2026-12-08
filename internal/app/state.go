@@ -27,6 +27,39 @@ type checkpoint struct {
 	Pending *pendingEvent `json:"pending,omitempty"`
 }
 
+func marshalCheckpoint(state *checkpoint) (string, error) {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func validateCheckpointState(state *checkpoint) error {
+	if state.Since <= 0 || len(state.Recent) > recentLimit {
+		return errors.New("invalid journal checkpoint")
+	}
+	if p := state.Pending; p != nil && (p.Cursor == "" || p.Event.ID == "" || p.Event.EventType != "SSH_SESSION_STARTED" ||
+		(p.Event.Severity != events.SeverityNormal && p.Event.Severity != events.SeverityCritical)) {
+		return errors.New("invalid undelivered event in checkpoint")
+	}
+	if state.Pending != nil && state.Pending.Event.SSHServer == "" {
+		state.Pending.Event.SSHServer = events.TailscaleSSH
+	}
+	return nil
+}
+
+func decodeCheckpoint(data string) (*checkpoint, error) {
+	var state checkpoint
+	if err := json.Unmarshal([]byte(data), &state); err != nil {
+		return nil, fmt.Errorf("read SQLite journal checkpoint: %w", err)
+	}
+	if err := validateCheckpointState(&state); err != nil {
+		return nil, err
+	}
+	return &state, nil
+}
+
 func loadCheckpoint(path string) (*checkpoint, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -40,16 +73,8 @@ func loadCheckpoint(path string) (*checkpoint, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("read checkpoint: %w", err)
 	}
-	if state.Since <= 0 || len(state.Recent) > recentLimit {
-		return nil, errors.New("invalid journal checkpoint")
-	}
-	if p := state.Pending; p != nil && (p.Cursor == "" || p.Event.ID == "" || p.Event.EventType != "SSH_SESSION_STARTED" ||
-		(p.Event.Severity != events.SeverityNormal && p.Event.Severity != events.SeverityCritical)) {
-		return nil, errors.New("invalid undelivered event in checkpoint")
-	}
-	// Earlier checkpoints contained only Tailscale SSH sessions.
-	if state.Pending != nil && state.Pending.Event.SSHServer == "" {
-		state.Pending.Event.SSHServer = events.TailscaleSSH
+	if err := validateCheckpointState(&state); err != nil {
+		return nil, err
 	}
 	return &state, nil
 }

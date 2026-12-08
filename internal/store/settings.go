@@ -266,7 +266,7 @@ func LoadTrustConfig(ctx context.Context, db *sql.DB, fallback TrustConfig) (Tru
 // GetCheckpoint returns the opaque checkpoint blob for a named source kind.
 func GetCheckpoint(ctx context.Context, db *sql.DB, kind string) (string, bool, error) {
 	var data string
-	err := db.QueryRowContext(ctx, `SELECT data FROM checkpoints WHERE id = 1 AND kind = ?`, kind).Scan(&data)
+	err := db.QueryRowContext(ctx, `SELECT data FROM checkpoints WHERE kind = ?`, kind).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -279,8 +279,8 @@ func GetCheckpoint(ctx context.Context, db *sql.DB, kind string) (string, bool, 
 // PutCheckpoint stores the opaque checkpoint blob for a named source kind.
 func PutCheckpoint(ctx context.Context, db *sql.DB, kind, data string) error {
 	_, err := db.ExecContext(ctx, `
-		INSERT INTO checkpoints (id, kind, data) VALUES (1, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, data = excluded.data`, kind, data)
+		INSERT INTO checkpoints (kind, data) VALUES (?, ?)
+		ON CONFLICT(kind) DO UPDATE SET data = excluded.data`, kind, data)
 	return err
 }
 
