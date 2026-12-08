@@ -224,8 +224,27 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		_, sub = source.Detect(ctx, mode, cfg.Tailscale.Binary)
 	}
 	logger.Info("tailwatch started", "mode", mode, "dashboard", cfg.Dashboard.Bind, "db", dbFile)
+
+	// Start audit file reader if it's the selected source for Tailscale SSH
+	var auditFileReader *source.AuditFileReader
+	if mode == source.ModeTailscale && sub == source.SubAudit {
+		// Check if audit file is the selected source (not just journald audit)
+		health, _ := source.Detect(ctx, mode, cfg.Tailscale.Binary)
+		if health.AuditAvailable && health.AuditDetail == "auditd log readable at /var/log/audit/audit.log" {
+			auditFileReader = source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
+			if err := auditFileReader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) }); err != nil {
+				logger.Warn("failed to start audit file reader", "error", err)
+			}
+		}
+	}
+
 	if err := daemon.FollowMode(ctx, mode, sub, statePath, stderr); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Warn("collector stopped", "error", err)
+	}
+	
+	// Stop audit file reader if it was started
+	if auditFileReader != nil {
+		auditFileReader.Stop()
 	}
 	return ctx.Err()
 }
@@ -266,11 +285,14 @@ func tailscaleIPv4() string {
 	return strings.TrimSpace(out)
 }
 
-// persistFunc reconciles the outbox after successful delivery.
+// persistFunc enqueues the event for delivery by the DeliveryWorker.
+// It does NOT mark the outbox as delivered; the DeliveryWorker does that
+// only after successful remote delivery.
 func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
 	return func(ctx context.Context, e events.Event) error {
 		ev := store.FromEvent(e)
-		return store.MarkOutboxDeliveredByEvent(ctx, db, ev.ID)
+		_, err := store.Append(ctx, db, store.AppendTx{Event: ev})
+		return err
 	}
 }
 
