@@ -320,3 +320,35 @@ func TestConcurrentDashboardTrustUpdatesStayConsistent(t *testing.T) {
 		t.Fatalf("database and active trust diverged: persisted=%+v active=%+v", persisted, active)
 	}
 }
+
+func TestDashboardServesBrandAssetsAndCoreRoutes(t *testing.T) {
+	s, _ := newServer(t)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+
+	for _, path := range []string{
+		"/logo/tailwatch-logo-dark.svg",
+		"/logo/tailwatch-logo-light.svg",
+		"/logo/tailwatch-mark.svg",
+		"/static/app.css",
+		"/static/app.js",
+	} {
+		resp, err := srv.Client().Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status=%d", path, resp.StatusCode)
+		}
+	}
+
+	resp, err := srv.Client().Get(srv.URL + "/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login status=%d", resp.StatusCode)
+	}
+}
