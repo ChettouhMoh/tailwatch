@@ -5,7 +5,9 @@ package source
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,9 +39,12 @@ type auditFileIdentity struct {
 }
 
 type auditFileCheckpoint struct {
-	Position int64  `json:"position"`
-	Device   uint64 `json:"device"`
-	Inode    uint64 `json:"inode"`
+	Position     int64  `json:"position"`
+	Device       uint64 `json:"device"`
+	Inode        uint64 `json:"inode"`
+	AnchorOffset int64  `json:"anchor_offset,omitempty"`
+	AnchorLength int64  `json:"anchor_length,omitempty"`
+	AnchorSHA256 string `json:"anchor_sha256,omitempty"`
 	// Inode is retained for compatibility with checkpoints written before
 	// device identity was added.
 }
@@ -53,11 +58,14 @@ type AuditFileReader struct {
 	started     bool
 	stopped     bool
 
-	mu       sync.Mutex
-	position int64
-	device   uint64
-	inode    uint64
-	cursor   string
+	mu           sync.Mutex
+	position     int64
+	device       uint64
+	inode        uint64
+	cursor       string
+	anchorOffset int64
+	anchorLength int64
+	anchorSHA256 string
 
 	oldStableSize   int64
 	oldStableChecks int
@@ -121,6 +129,9 @@ func (r *AuditFileReader) Start(ctx context.Context, handle func(Record) error) 
 		r.position = cp.Position
 		r.device = cp.Device
 		r.inode = cp.Inode
+		r.anchorOffset = cp.AnchorOffset
+		r.anchorLength = cp.AnchorLength
+		r.anchorSHA256 = cp.AnchorSHA256
 		r.cursor = cursorData
 		r.mu.Unlock()
 	}
@@ -209,7 +220,7 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 		r.position = 0
 		r.device = currentIdentity.Device
 		r.inode = currentIdentity.Inode
-		if err := r.persistCheckpoint(ctx, r.position, r.device, r.inode); err != nil {
+		if err := r.persistCheckpointWithAnchor(ctx, r.position, r.device, r.inode, 0, 0, ""); err != nil {
 			return err
 		}
 		if r.position > info.Size() {
@@ -220,6 +231,14 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 	}
 
 	saved := auditFileIdentity{Device: r.device, Inode: r.inode}
+	if currentIdentity == saved {
+		if err := r.validateOrEstablishAnchor(ctx, current, info.Size(), r.device, r.inode); err != nil {
+			return err
+		}
+		if r.position > info.Size() {
+			return nil
+		}
+	}
 	if currentIdentity.Device != saved.Device || currentIdentity.Inode != saved.Inode {
 		r.logger.Info("audit log rotated", "old_device", saved.Device, "old_inode", saved.Inode,
 			"new_device", currentIdentity.Device, "new_inode", currentIdentity.Inode)
@@ -266,7 +285,7 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 			if r.oldStableChecks < 2 {
 				return nil
 			}
-			if err := r.persistCheckpoint(ctx, 0, currentIdentity.Device, currentIdentity.Inode); err != nil {
+			if err := r.persistCheckpointWithAnchor(ctx, 0, currentIdentity.Device, currentIdentity.Inode, 0, 0, ""); err != nil {
 				return err
 			}
 			r.oldStableSize = 0
@@ -274,7 +293,7 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 		} else {
 			r.logger.Warn("audit log continuity warning: saved inode not found; resuming at beginning of current file",
 				"old_device", saved.Device, "old_inode", saved.Inode, "path", r.path)
-			if err := r.persistCheckpoint(ctx, 0, currentIdentity.Device, currentIdentity.Inode); err != nil {
+			if err := r.persistCheckpointWithAnchor(ctx, 0, currentIdentity.Device, currentIdentity.Inode, 0, 0, ""); err != nil {
 				return err
 			}
 		}
@@ -286,7 +305,7 @@ func (r *AuditFileReader) readNewLines(ctx context.Context, handle func(Record) 
 	}
 	if r.position > currentInfo.Size() {
 		r.logger.Warn("audit log copytruncate detected", "old_position", r.position, "new_size", currentInfo.Size(), "path", r.path)
-		if err := r.persistCheckpoint(ctx, 0, r.device, r.inode); err != nil {
+		if err := r.persistCheckpointWithAnchor(ctx, 0, r.device, r.inode, 0, 0, ""); err != nil {
 			return err
 		}
 	}
@@ -300,6 +319,79 @@ func linuxAuditIdentity(info os.FileInfo) (auditFileIdentity, bool) {
 		return auditFileIdentity{}, false
 	}
 	return auditFileIdentity{Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}, true
+}
+
+func anchorHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *AuditFileReader) validateOrEstablishAnchor(ctx context.Context, file *os.File, size int64, device, inode uint64) error {
+	if r.position > size {
+		r.logger.Warn("audit log copytruncate detected", "old_position", r.position, "new_size", size)
+		return r.persistCheckpointWithAnchor(ctx, 0, device, inode, 0, 0, "")
+	}
+	if r.position == 0 {
+		return nil
+	}
+
+	if r.anchorSHA256 != "" {
+		if r.anchorOffset < 0 || r.anchorLength <= 0 ||
+			r.anchorLength > auditMaxRecordSize+1 ||
+			r.anchorOffset+r.anchorLength != r.position {
+			return r.resetCopytruncate(ctx, device, inode, r.position, size)
+		}
+		data := make([]byte, r.anchorLength)
+		n, err := file.ReadAt(data, r.anchorOffset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("verify audit file anchor: %w", err)
+		}
+		if int64(n) != r.anchorLength || anchorHash(data[:n]) != r.anchorSHA256 {
+			return r.resetCopytruncate(ctx, device, inode, r.position, size)
+		}
+		return nil
+	}
+
+	// Older checkpoints have no anchor. Establish a bounded baseline from the
+	// exact last complete line already covered by the saved position.
+	readSize := r.position
+	if readSize > auditMaxRecordSize+1 {
+		readSize = auditMaxRecordSize + 1
+	}
+	offset := r.position - readSize
+	data := make([]byte, readSize)
+	n, err := file.ReadAt(data, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("establish audit file anchor: %w", err)
+	}
+	data = data[:n]
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		return nil
+	}
+	lineStartRelative := bytes.LastIndexByte(data[:len(data)-1], '\n')
+	lineStart := offset
+	if lineStartRelative >= 0 {
+		lineStart = offset + int64(lineStartRelative) + 1
+	}
+	length := r.position - lineStart
+	if length <= 0 || length > auditMaxRecordSize+1 {
+		return nil
+	}
+	anchor := make([]byte, length)
+	n, err = file.ReadAt(anchor, lineStart)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("establish audit file anchor: %w", err)
+	}
+	if int64(n) != length {
+		return nil
+	}
+	return r.persistCheckpointWithAnchor(ctx, r.position, device, inode,
+		lineStart, length, anchorHash(anchor))
+}
+
+func (r *AuditFileReader) resetCopytruncate(ctx context.Context, device, inode uint64, oldPosition, newSize int64) error {
+	r.logger.Warn("audit log copytruncate detected", "old_position", oldPosition, "new_size", newSize, "path", r.path)
+	return r.persistCheckpointWithAnchor(ctx, 0, device, inode, 0, 0, "")
 }
 
 func (r *AuditFileReader) findIdentity(identity auditFileIdentity) (*os.File, os.FileInfo, bool, error) {
@@ -346,7 +438,7 @@ func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int6
 	if position > size {
 		r.logger.Warn("audit log copytruncate detected", "old_position", position, "new_size", size)
 		position = 0
-		if err := r.persistCheckpoint(ctx, 0, device, inode); err != nil {
+		if err := r.persistCheckpointWithAnchor(ctx, 0, device, inode, 0, 0, ""); err != nil {
 			return false, err
 		}
 	}
@@ -377,9 +469,16 @@ func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int6
 					line := append([]byte(nil), pending...)
 					pending = pending[:0]
 					lineEnd := absolute + int64(newline) + 1
+					lineStart := lineEnd - int64(len(line)) - 1
+					lineWithNewline := make([]byte, 0, len(line)+1)
+					lineWithNewline = append(lineWithNewline, line...)
+					lineWithNewline = append(lineWithNewline, '\n')
+					lineLength := int64(len(lineWithNewline))
+					lineAnchor := anchorHash(lineWithNewline)
 
 					if len(bytes.TrimSpace(line)) == 0 {
-						if err := r.persistCheckpoint(ctx, lineEnd, device, inode); err != nil {
+						if err := r.persistCheckpointWithAnchor(ctx, lineEnd, device, inode,
+							lineStart, lineLength, lineAnchor); err != nil {
 							return false, err
 						}
 					} else {
@@ -404,7 +503,8 @@ func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int6
 						if err := handle(record); err != nil {
 							return false, fmt.Errorf("handle audit record at byte %d: %w", lineEnd-int64(len(line))-1, err)
 						}
-						if err := r.persistCheckpoint(ctx, lineEnd, device, inode); err != nil {
+						if err := r.persistCheckpointWithAnchor(ctx, lineEnd, device, inode,
+							lineStart, lineLength, lineAnchor); err != nil {
 							return false, err
 						}
 					}
@@ -434,7 +534,20 @@ func (r *AuditFileReader) readFile(ctx context.Context, file *os.File, size int6
 }
 
 func (r *AuditFileReader) persistCheckpoint(ctx context.Context, position int64, device, inode uint64) error {
-	cp := auditFileCheckpoint{Position: position, Device: device, Inode: inode}
+	return r.persistCheckpointWithAnchor(ctx, position, device, inode,
+		r.anchorOffset, r.anchorLength, r.anchorSHA256)
+}
+
+func (r *AuditFileReader) persistCheckpointWithAnchor(ctx context.Context, position int64, device, inode uint64,
+	anchorOffset, anchorLength int64, anchorSHA256 string) error {
+	cp := auditFileCheckpoint{
+		Position:     position,
+		Device:       device,
+		Inode:        inode,
+		AnchorOffset: anchorOffset,
+		AnchorLength: anchorLength,
+		AnchorSHA256: anchorSHA256,
+	}
 	data, err := json.Marshal(cp)
 	if err != nil {
 		return fmt.Errorf("encode audit file checkpoint: %w", err)
@@ -446,6 +559,9 @@ func (r *AuditFileReader) persistCheckpoint(ctx context.Context, position int64,
 	r.position = position
 	r.device = device
 	r.inode = inode
+	r.anchorOffset = anchorOffset
+	r.anchorLength = anchorLength
+	r.anchorSHA256 = anchorSHA256
 	r.cursor = cursor
 	return nil
 }

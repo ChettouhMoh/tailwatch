@@ -584,6 +584,192 @@ func TestAuditFileRotatedSearchPermissionError(t *testing.T) {
 	}
 }
 
+func TestAuditFileReplacementLargerThanOldOffset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	initial := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	var sequence []string
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldPosition := reader.position
+
+	replacement := validAuditLine("1768468803.123:459") + "\n" +
+		validAuditLine("1768468804.123:460") + "\n"
+	if err := os.WriteFile(path, []byte(replacement), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(replacement)) <= oldPosition {
+		t.Fatal("test replacement is not larger than the old offset")
+	}
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequence) != 3 ||
+		sequence[1] != "1768468803.123:459" ||
+		sequence[2] != "1768468804.123:460" {
+		t.Fatalf("larger rewrite sequence=%v", sequence)
+	}
+}
+
+func TestAuditFileNormalAppendPreservesAnchor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	initial := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	var sequence []string
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	appended := validAuditLine("1768468801.123:457") + "\n"
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(appended); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequence) != 2 ||
+		sequence[0] != "1768468800.123:456" ||
+		sequence[1] != "1768468801.123:457" {
+		t.Fatalf("append sequence=%v", sequence)
+	}
+}
+
+func TestAuditFileOldCheckpointEstablishesAnchor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	initial := validAuditLine("1768468800.123:456") + "\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, _ := linuxAuditIdentity(info)
+	oldJSON, err := json.Marshal(auditFileCheckpoint{
+		Position: int64(len(initial)),
+		Device:   identity.Device,
+		Inode:    identity.Inode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutCheckpoint(context.Background(), db, "audit_file", string(oldJSON)); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := NewAuditFileReader(path, db, slog.Default())
+	var sequence []string
+	if err := reader.Start(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader.Stop()
+	if len(sequence) != 0 {
+		t.Fatalf("old checkpoint replayed records: %v", sequence)
+	}
+	reader.mu.Lock()
+	anchorSHA := reader.anchorSHA256
+	anchorOffset := reader.anchorOffset
+	anchorLength := reader.anchorLength
+	reader.mu.Unlock()
+	if anchorSHA == "" || anchorOffset != 0 || anchorLength != int64(len(initial)) {
+		t.Fatalf("baseline anchor offset=%d length=%d hash=%q", anchorOffset, anchorLength, anchorSHA)
+	}
+
+	appended := validAuditLine("1768468801.123:457") + "\n"
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(appended); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	sequence = nil
+	if err := reader.readNewLines(context.Background(), func(r Record) error {
+		sequence = append(sequence, r.Cursor)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequence) != 1 || sequence[0] != "1768468801.123:457" {
+		t.Fatalf("post-baseline append=%v", sequence)
+	}
+}
+
+func TestAuditFileHandlerFailureDoesNotAdvanceAnchor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	initial := validAuditLine("1768468800.123:456") + "\n"
+	appended := validAuditLine("1768468801.123:457") + "\n"
+	if err := os.WriteFile(path, []byte(initial+appended), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := auditTestDB(t)
+	reader := NewAuditFileReader(path, db, slog.Default())
+	if err := reader.readFile(context.Background(), mustOpen(t, path),
+		int64(len(initial+appended)), 0, 0, 0,
+		func(Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	oldPosition := reader.position
+	oldAnchor := reader.anchorSHA256
+	if oldPosition != int64(len(initial+appended)) || oldAnchor == "" {
+		t.Fatalf("unexpected initial state position=%d anchor=%q", oldPosition, oldAnchor)
+	}
+
+	// Start a second reader at the same content and make the only new handler fail.
+	reader2 := NewAuditFileReader(path, db, slog.Default())
+	reader2.position = int64(len(initial))
+	reader2.device = reader.device
+	reader2.inode = reader.inode
+	reader2.anchorOffset = 0
+	reader2.anchorLength = int64(len(initial))
+	reader2.anchorSHA256 = anchorHash([]byte(initial))
+	err := reader2.readFile(context.Background(), mustOpen(t, path),
+		int64(len(initial+appended)), reader2.device, reader2.inode,
+		reader2.position, func(Record) error { return errors.New("handler failed") })
+	if err == nil {
+		t.Fatal("handler failure unexpectedly succeeded")
+	}
+	if reader2.position != int64(len(initial)) || reader2.anchorSHA256 != anchorHash([]byte(initial)) {
+		t.Fatalf("handler failure advanced checkpoint: position=%d anchor=%q",
+			reader2.position, reader2.anchorSHA256)
+	}
+}
+
 func TestAuditFileLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
