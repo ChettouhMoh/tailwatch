@@ -143,7 +143,7 @@ func TestAuditFileOversizedRecord(t *testing.T) {
 	}
 	db := auditTestDB(t)
 	reader := NewAuditFileReader(path, db, slog.Default())
-	_, err := reader.readNewLines(context.Background(), func(r Record) error { return nil })
+	err := reader.readNewLines(context.Background(), func(r Record) error { return nil })
 	if !errors.Is(err, ErrAuditRecordTooLarge) {
 		t.Fatalf("expected oversized error, got %v", err)
 	}
@@ -221,10 +221,10 @@ func TestAuditFileRenameRotationDrainsOldBeforeSwitch(t *testing.T) {
 	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	r.mu.Lock()
+	reader.mu.Lock()
 	activeInode := reader.inode
 	activePosition := reader.position
-	r.mu.Unlock()
+	reader.mu.Unlock()
 	if activeInode == 0 {
 		t.Fatal("reader lost saved old inode")
 	}
@@ -236,9 +236,9 @@ func TestAuditFileRenameRotationDrainsOldBeforeSwitch(t *testing.T) {
 	if err := reader.readNewLines(context.Background(), func(r Record) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	r.mu.Lock()
+	reader.mu.Lock()
 	newActiveInode := reader.inode
-	r.mu.Unlock()
+	reader.mu.Unlock()
 	if newActiveInode == activeInode {
 		t.Fatal("reader did not switch to the new inode after stability")
 	}
@@ -323,9 +323,9 @@ func TestAuditFileRenameOldFileGrowthRetainsOldInode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r.mu.Lock()
+	reader.mu.Lock()
 	oldIdentity := auditFileIdentity{Device: reader.device, Inode: reader.inode}
-	r.mu.Unlock()
+	reader.mu.Unlock()
 
 	oldLine := validAuditLine("1768468800.123:456")
 	if err := os.WriteFile(path, []byte(oldLine+"\n"), 0600); err != nil {
@@ -367,9 +367,9 @@ func TestAuditFileRenameOldFileGrowthRetainsOldInode(t *testing.T) {
 		t.Fatalf("late growth sequence=%v, want late old record", sequence)
 	}
 
-	r.mu.Lock()
+	reader.mu.Lock()
 	activeIdentity := auditFileIdentity{Device: reader.device, Inode: reader.inode}
-	r.mu.Unlock()
+	reader.mu.Unlock()
 	if activeIdentity != oldIdentity {
 		t.Fatalf("reader switched to %v; want old inode %v", activeIdentity, oldIdentity)
 	}
@@ -413,9 +413,9 @@ func TestAuditFileRestartAndMissingInode(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted.Stop()
-	r.mu.Lock()
+	reader.mu.Lock()
 	oldInode := reader.inode
-	r.mu.Unlock()
+	reader.mu.Unlock()
 	restarted.mu.Lock()
 	activeInode := restarted.inode
 	restarted.mu.Unlock()
@@ -739,7 +739,7 @@ func TestAuditFileHandlerFailureDoesNotAdvanceAnchor(t *testing.T) {
 	}
 	db := auditTestDB(t)
 	reader := NewAuditFileReader(path, db, slog.Default())
-	if err := reader.readFile(context.Background(), mustOpen(t, path),
+	if _, err := reader.readFile(context.Background(), mustOpen(t, path),
 		int64(len(initial+appended)), 0, 0, 0,
 		func(Record) error { return nil }); err != nil {
 		t.Fatal(err)
@@ -758,7 +758,7 @@ func TestAuditFileHandlerFailureDoesNotAdvanceAnchor(t *testing.T) {
 	reader2.anchorOffset = 0
 	reader2.anchorLength = int64(len(initial))
 	reader2.anchorSHA256 = anchorHash([]byte(initial))
-	err := reader2.readFile(context.Background(), mustOpen(t, path),
+	_, err := reader2.readFile(context.Background(), mustOpen(t, path),
 		int64(len(initial+appended)), reader2.device, reader2.inode,
 		reader2.position, func(Record) error { return errors.New("handler failed") })
 	if err == nil {
