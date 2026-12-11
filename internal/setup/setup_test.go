@@ -3,6 +3,7 @@ package setup
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,8 +11,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"tailwatch/internal/source"
+	"tailwatch/internal/store"
 )
 
 func testOpts(t *testing.T, input string) (Options, *bytes.Buffer, *bytes.Buffer) {
@@ -147,17 +150,22 @@ func TestValidatePasswordRules(t *testing.T) {
 func TestSetupBootstrapCleanup(t *testing.T) {
 	password := "correct horse battery"
 
-	t.Run("successful restart removes bootstrap", func(t *testing.T) {
+	t.Run("restart succeeds but provisioning fails", func(t *testing.T) {
 		old := isRoot
 		isRoot = func() bool { return true }
 		defer func() { isRoot = old }()
-		opts, _, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts, out, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
 		opts.Restart = func(context.Context) error { return nil }
-		if err := Run(context.Background(), opts); err != nil {
-			t.Fatal(err)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		if err := Run(ctx, opts); err == nil || !strings.Contains(err.Error(), "provisioning was not verified") {
+			t.Fatalf("setup error=%v, want provisioning verification failure", err)
 		}
-		if _, err := os.Lstat(opts.BootstrapPath); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("bootstrap was not removed: %v", err)
+		if _, err := os.Stat(opts.BootstrapPath); err != nil {
+			t.Fatalf("bootstrap was removed after provisioning failure: %v", err)
+		}
+		if strings.Contains(out.String(), "Tailwatch configured.") {
+			t.Fatal("setup printed a successful summary after provisioning failure")
 		}
 	})
 
@@ -165,17 +173,167 @@ func TestSetupBootstrapCleanup(t *testing.T) {
 		old := isRoot
 		isRoot = func() bool { return true }
 		defer func() { isRoot = old }()
-		opts, _, errOut := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts, out, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
 		opts.Restart = func(context.Context) error { return errors.New("restart failed") }
-		if err := Run(context.Background(), opts); err != nil {
-			t.Fatal(err)
+		if err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "could not restart service") {
+			t.Fatalf("setup error=%v, want restart failure", err)
 		}
 		if _, err := os.Stat(opts.BootstrapPath); err != nil {
 			t.Fatalf("bootstrap was removed after failed restart: %v", err)
 		}
-		if !strings.Contains(errOut.String(), "could not restart service") {
-			t.Fatalf("restart warning missing: %q", errOut.String())
+		if strings.Contains(out.String(), "Tailwatch configured.") {
+			t.Fatal("setup printed a successful summary after restart failure")
 		}
+	})
+
+	t.Run("successful provisioning clears bootstrap", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts.Restart = func(ctx context.Context) error {
+			boot, ok, err := store.ReadBootstrap(opts.BootstrapPath)
+			if err != nil || !ok {
+				return errors.New("bootstrap unavailable to service")
+			}
+			db, err := store.Open(filepath.Join(opts.StateDir, "tailwatch.db"))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			return store.Provision(ctx, db, opts.StateDir, boot)
+		}
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		assertBootstrapCleared(t, opts.BootstrapPath)
+	})
+
+	t.Run("existing provisioned installation remains unchanged", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, _ := testOpts(t, "newadmin\n"+password+"\n"+password+"\n1\n1\n")
+		dbPath := filepath.Join(opts.StateDir, "tailwatch.db")
+		db, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := make([]byte, 32)
+		for i := range key {
+			key[i] = byte(i + 1)
+		}
+		existing := &store.Bootstrap{
+			Username:     "existing",
+			PasswordHash: "existing-password-hash",
+			MasterKey:    base64.StdEncoding.EncodeToString(key),
+		}
+		if err := store.Provision(context.Background(), db, opts.StateDir, existing); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		opts.Restart = func(ctx context.Context) error {
+			boot, _, err := store.ReadBootstrap(opts.BootstrapPath)
+			if err != nil {
+				return err
+			}
+			serviceDB, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer serviceDB.Close()
+			return store.Provision(ctx, serviceDB, opts.StateDir, boot)
+		}
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		checkDB, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer checkDB.Close()
+		admin, err := store.GetAdmin(context.Background(), checkDB)
+		if err != nil || admin.Username != existing.Username || admin.PasswordHash != existing.PasswordHash {
+			t.Fatalf("existing administrator changed: admin=%+v err=%v", admin, err)
+		}
+		gotKey, err := store.LoadMasterKey(opts.StateDir)
+		if err != nil || string(gotKey) != string(key) {
+			t.Fatalf("existing master key changed: err=%v", err)
+		}
+		assertBootstrapCleared(t, opts.BootstrapPath)
+	})
+
+	t.Run("partial provisioning recovers without replacing bootstrap", func(t *testing.T) {
+		old := isRoot
+		isRoot = func() bool { return true }
+		defer func() { isRoot = old }()
+		opts, _, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		ctx, cancel := context.WithCancel(context.Background())
+		opts.Restart = func(ctx context.Context) error {
+			boot, ok, err := store.ReadBootstrap(opts.BootstrapPath)
+			if err != nil || !ok {
+				return errors.New("bootstrap unavailable")
+			}
+			db, err := store.Open(filepath.Join(opts.StateDir, "tailwatch.db"))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			if err := store.PutAdmin(ctx, db, boot.Username, boot.PasswordHash); err != nil {
+				return err
+			}
+			cancel()
+			return nil
+		}
+		err := Run(ctx, opts)
+		cancel()
+		if err == nil {
+			t.Fatal("partial provisioning unexpectedly succeeded")
+		}
+		originalBoot, ok, err := store.ReadBootstrap(opts.BootstrapPath)
+		if err != nil || !ok {
+			t.Fatalf("bootstrap not retained for recovery: ok=%v err=%v", ok, err)
+		}
+		db, err := store.Open(filepath.Join(opts.StateDir, "tailwatch.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin, adminErr := store.GetAdmin(context.Background(), db)
+		db.Close()
+		if adminErr != nil || admin.Username != originalBoot.Username ||
+			admin.PasswordHash != originalBoot.PasswordHash {
+			t.Fatalf("first attempt did not leave the expected partial administrator: admin=%+v err=%v",
+				admin, adminErr)
+		}
+		if _, err := store.LoadMasterKey(opts.StateDir); err == nil {
+			t.Fatal("first attempt unexpectedly persisted the master key")
+		}
+
+		opts.Streams.In = strings.NewReader("1\n1\n")
+		opts.Restart = func(ctx context.Context) error {
+			boot, ok, err := store.ReadBootstrap(opts.BootstrapPath)
+			if err != nil || !ok {
+				return errors.New("bootstrap unavailable for recovery")
+			}
+			if boot.Username != originalBoot.Username || boot.PasswordHash != originalBoot.PasswordHash ||
+				boot.MasterKey != originalBoot.MasterKey {
+				return errors.New("setup replaced recovery bootstrap")
+			}
+			db, err := store.Open(filepath.Join(opts.StateDir, "tailwatch.db"))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			return store.Provision(ctx, db, opts.StateDir, boot)
+		}
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		assertBootstrapCleared(t, opts.BootstrapPath)
 	})
 
 	t.Run("no restart callback preserves bootstrap", func(t *testing.T) {
@@ -192,12 +350,27 @@ func TestSetupBootstrapCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("cleanup failure warns", func(t *testing.T) {
+	t.Run("cleanup failure is returned", func(t *testing.T) {
 		old := isRoot
 		isRoot = func() bool { return true }
 		defer func() { isRoot = old }()
-		opts, _, errOut := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
+		opts, out, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
 		opts.Restart = func(context.Context) error {
+			boot, ok, err := store.ReadBootstrap(opts.BootstrapPath)
+			if err != nil || !ok {
+				return errors.New("bootstrap unavailable")
+			}
+			db, err := store.Open(filepath.Join(opts.StateDir, "tailwatch.db"))
+			if err != nil {
+				return err
+			}
+			if err := store.Provision(context.Background(), db, opts.StateDir, boot); err != nil {
+				db.Close()
+				return err
+			}
+			if err := db.Close(); err != nil {
+				return err
+			}
 			if err := os.Remove(opts.BootstrapPath); err != nil {
 				return err
 			}
@@ -209,11 +382,29 @@ func TestSetupBootstrapCleanup(t *testing.T) {
 			}
 			return nil
 		}
-		if err := Run(context.Background(), opts); err != nil {
-			t.Fatal(err)
+		if err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "could not clear bootstrap credential") {
+			t.Fatalf("setup error=%v, want cleanup failure", err)
 		}
-		if !strings.Contains(errOut.String(), "could not remove bootstrap credential") {
-			t.Fatalf("cleanup warning missing: %q", errOut.String())
+		if strings.Contains(out.String(), "Tailwatch configured.") {
+			t.Fatal("setup printed a successful summary after bootstrap cleanup failure")
 		}
 	})
+}
+
+func assertBootstrapCleared(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read cleared bootstrap placeholder: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("bootstrap still contains %d bytes after provisioning", len(data))
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat cleared bootstrap placeholder: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("cleared bootstrap permissions=%v, want 0600", info.Mode().Perm())
+	}
 }

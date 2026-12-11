@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -149,6 +150,39 @@ func LoadMasterKey(stateDir string) ([]byte, error) {
 		return nil, errors.New("master key file is invalid")
 	}
 	return key, nil
+}
+
+// CheckProvisioned reports whether the database contains an administrator and
+// the corresponding state directory contains a loadable master key. It opens
+// the database read-only so setup can verify service provisioning without
+// creating or migrating the service database itself.
+func CheckProvisioned(ctx context.Context, dbPath, stateDir string) (bool, error) {
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("stat provisioning database: %w", err)
+	}
+
+	dbURL := url.URL{Scheme: "file", Path: dbPath}
+	db, err := sql.Open("sqlite", dbURL.String()+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return false, fmt.Errorf("open provisioning database: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		return false, fmt.Errorf("open provisioning database: %w", err)
+	}
+
+	if _, err := GetAdmin(ctx, db); errors.Is(err, ErrNoAdmin) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("check provisioned administrator: %w", err)
+	}
+	if _, err := LoadMasterKey(stateDir); err != nil {
+		return false, fmt.Errorf("check provisioned master key: %w", err)
+	}
+	return true, nil
 }
 
 func writeMasterKey(stateDir string, key []byte) error {

@@ -6,7 +6,8 @@ set -eu
 (umask 077 && : >> /etc/tailwatch/channel.json)
 chmod 0600 /etc/tailwatch/channel.json
 # The one-time bootstrap credential is created by `tailwatch setup` (root, 0600).
-# Create an empty placeholder so the optional systemd credential always resolves.
+# Keep an empty placeholder so the systemd credential source remains available
+# after setup clears the one-time credential.
 (umask 077 && : >> /etc/tailwatch/bootstrap.json)
 chmod 0600 /etc/tailwatch/bootstrap.json
 unit=tailwatch.service

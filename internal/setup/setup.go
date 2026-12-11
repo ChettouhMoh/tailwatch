@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 
@@ -51,6 +52,11 @@ type Options struct {
 // ErrNotRoot is returned when setup is not run with sufficient privileges.
 var ErrNotRoot = errors.New("tailwatch setup must be run as root (use sudo)")
 
+const (
+	provisioningWaitTimeout  = 2 * time.Minute
+	provisioningPollInterval = 250 * time.Millisecond
+)
+
 // Run executes the wizard.
 func Run(ctx context.Context, opts Options) error {
 	if opts.Streams.Out == nil {
@@ -65,32 +71,19 @@ func Run(ctx context.Context, opts Options) error {
 		return ErrNotRoot
 	}
 
-	// Step 1 — administrator.
-	fmt.Fprintln(opts.Streams.Out, "Create the Tailwatch dashboard administrator.")
-	username, err := prompt(r, opts.Streams, "Dashboard administrator username: ")
+	// Reuse a pending bootstrap so retries can recover an admin created before
+	// the master key was persisted. Never replace recovery credentials.
+	boot, hasBootstrap, err := store.ReadBootstrap(opts.BootstrapPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("read existing bootstrap: %w", err)
 	}
-	if err := validateUsername(username); err != nil {
-		return err
-	}
-	password, err := promptPassword(r, opts.Streams, "Dashboard administrator password: ")
-	if err != nil {
-		return err
-	}
-	confirm, err := promptPassword(r, opts.Streams, "Confirm password: ")
-	if err != nil {
-		return err
-	}
-	if password != confirm {
-		return errors.New("passwords do not match")
-	}
-	if err := validatePassword(password, username); err != nil {
-		return err
-	}
-	hash, err := crypto.HashPassword(password)
-	if err != nil {
-		return err
+	if hasBootstrap {
+		fmt.Fprintln(opts.Streams.Out, "Reusing the existing bootstrap credential for provisioning.")
+	} else {
+		boot, err = promptAdministrator(r, opts.Streams)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Step 2 — monitoring mode.
@@ -125,30 +118,131 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	// One-time bootstrap credential for the service.
-	key, err := crypto.NewMasterKey()
-	if err != nil {
-		return err
-	}
-	boot := store.Bootstrap{
-		Username:     username,
-		PasswordHash: hash,
-		MasterKey:    base64.StdEncoding.EncodeToString(key),
-	}
-	if err := writeJSON(opts.BootstrapPath, boot, 0600); err != nil {
-		return fmt.Errorf("write bootstrap: %w", err)
+	if !hasBootstrap {
+		if err := writeBootstrap(opts.BootstrapPath, boot); err != nil {
+			return fmt.Errorf("write bootstrap: %w", err)
+		}
 	}
 
 	// Step 4 — start and verify.
 	if opts.Restart != nil {
 		if err := opts.Restart(ctx); err != nil {
-			fmt.Fprintf(opts.Streams.Err, "warning: could not restart service: %v\n", err)
-		} else if opts.BootstrapPath != "" {
-			if err := os.Remove(opts.BootstrapPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				fmt.Fprintf(opts.Streams.Err, "warning: could not remove bootstrap credential: %v\n", err)
+			return fmt.Errorf("could not restart service: %w", err)
+		}
+		if err := waitForProvisioning(ctx, opts.StateDir); err != nil {
+			return err
+		}
+		if opts.BootstrapPath != "" {
+			if err := clearBootstrap(opts.BootstrapPath); err != nil {
+				return fmt.Errorf("could not clear bootstrap credential: %w", err)
 			}
 		}
 	}
 	printSummary(opts.Streams.Out, mode, bind, health)
+	return nil
+}
+
+func promptAdministrator(r *bufio.Reader, streams Streams) (*store.Bootstrap, error) {
+	fmt.Fprintln(streams.Out, "Create the Tailwatch dashboard administrator.")
+	username, err := prompt(r, streams, "Dashboard administrator username: ")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateUsername(username); err != nil {
+		return nil, err
+	}
+	password, err := promptPassword(r, streams, "Dashboard administrator password: ")
+	if err != nil {
+		return nil, err
+	}
+	confirm, err := promptPassword(r, streams, "Confirm password: ")
+	if err != nil {
+		return nil, err
+	}
+	if password != confirm {
+		return nil, errors.New("passwords do not match")
+	}
+	if err := validatePassword(password, username); err != nil {
+		return nil, err
+	}
+	hash, err := crypto.HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	key, err := crypto.NewMasterKey()
+	if err != nil {
+		return nil, err
+	}
+	return &store.Bootstrap{
+		Username:     username,
+		PasswordHash: hash,
+		MasterKey:    base64.StdEncoding.EncodeToString(key),
+	}, nil
+}
+
+func waitForProvisioning(ctx context.Context, stateDir string) error {
+	if stateDir == "" {
+		return errors.New("cannot verify service provisioning: state directory is required")
+	}
+	dbPath := filepath.Join(stateDir, "tailwatch.db")
+	timeout := time.NewTimer(provisioningWaitTimeout)
+	defer timeout.Stop()
+	ticker := time.NewTicker(provisioningPollInterval)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		ready, err := store.CheckProvisioned(ctx, dbPath, stateDir)
+		if err == nil && ready {
+			return nil
+		}
+		lastErr = err
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("service provisioning was not verified: %w", ctx.Err())
+		case <-timeout.C:
+			if lastErr != nil {
+				return fmt.Errorf("service provisioning was not verified within %s: %w",
+					provisioningWaitTimeout, lastErr)
+			}
+			return fmt.Errorf("service provisioning was not verified within %s: administrator or master key is not persisted",
+				provisioningWaitTimeout)
+		case <-ticker.C:
+		}
+	}
+}
+
+func writeBootstrap(path string, boot *store.Bootstrap) error {
+	if err := writeJSON(path, boot, 0600); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		return fmt.Errorf("secure bootstrap credential: %w", err)
+	}
+	return nil
+}
+
+func clearBootstrap(path string) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return errors.New("bootstrap path is not a regular file")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
 	return nil
 }
 
