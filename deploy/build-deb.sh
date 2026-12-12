@@ -31,6 +31,8 @@ else
         CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$tree/usr/bin/tailwatch" ./cmd/tailwatch
     )
 fi
+
+chmod 0755 "$tree/usr/bin/tailwatch"
 install -m 0755 "$repo/deploy/tailwatch-setup" "$tree/usr/bin/tailwatch-setup"
 install -m 0644 "$repo/config.example.json" "$tree/etc/tailwatch/config.json"
 install -m 0644 "$repo/deploy/tailwatch.service" "$tree/usr/lib/systemd/system/"
