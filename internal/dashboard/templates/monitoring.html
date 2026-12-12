@@ -13,26 +13,34 @@
     <main class="main-content">
       <header class="page-header">
         <div>
-          <p class="eyebrow">Collector diagnostics</p>
+          <p class="eyebrow">Coming soon</p>
           <h1>Monitoring</h1>
-          <p class="page-description">Read-only source availability and collector health.</p>
+          <p class="page-description">Advanced monitoring is under development.</p>
         </div>
       </header>
-      <section class="panel">
-        <div class="panel__header">
-          <div>
-            <p class="eyebrow">Runtime status</p>
-            <h2>Collector sources</h2>
-          </div>
+      <section class="panel monitoring-preview" aria-labelledby="monitoring-preview-title">
+        <div class="monitoring-preview__art" aria-hidden="true">
+          <svg viewBox="0 0 160 120" role="presentation">
+            <path d="M22 84h116M34 68l24-24 19 16 28-34 22 17" />
+            <circle cx="58" cy="44" r="5" />
+            <circle cx="77" cy="60" r="5" />
+            <circle cx="105" cy="26" r="5" />
+            <rect x="48" y="92" width="64" height="8" rx="4" />
+          </svg>
         </div>
-        <div id="health_box" class="loading-state"><span class="spinner"></span>Loading monitoring status…</div>
+        <div class="monitoring-preview__content">
+          <span class="status-pill status-pill--info">Under development</span>
+          <h2 id="monitoring-preview-title">A clearer view of your SSH activity</h2>
+          <p class="muted">Collector diagnostics and performance insights are on the way. Overview health remains available in the meantime.</p>
+          <ul class="monitoring-preview__features">
+            <li>SSH service and source diagnostics</li>
+            <li>Event and detection statistics</li>
+            <li>Future monitoring configuration visibility</li>
+          </ul>
+        </div>
       </section>
-      <aside class="notice notice--muted">
-        This page reports collector status only. It never changes SSH, Tailscale, ACL or firewall settings.
-      </aside>
     </main>
   </div>
   <div class="toast-region" id="toast_region" aria-live="polite"></div>
-  <script src="/static/app.js"></script>
 </body>
 </html>

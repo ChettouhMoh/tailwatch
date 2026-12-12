@@ -373,7 +373,6 @@ document.addEventListener('DOMContentLoaded',()=>{
   if(p==='/events')loadEvents();
   if(p==='/trust')loadTrust();
   if(p==='/notifications')loadNotifications();
-  if(p==='/monitoring')loadOverview();
   const applyFilters=document.getElementById('apply_event_filters');
   if(applyFilters)applyFilters.addEventListener('click',loadEvents);
   const eventsBody=document.getElementById('events_body');

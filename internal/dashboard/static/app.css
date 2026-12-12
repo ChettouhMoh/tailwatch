@@ -569,6 +569,34 @@ textarea { resize: vertical; min-height: 96px; }
 .health-table td { color: var(--tw-text-secondary); }
 .health-table td.mono { font-family: "IBM Plex Mono", ui-monospace, monospace; }
 
+.monitoring-preview {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(0, 1.2fr);
+  gap: 28px;
+  align-items: center;
+  padding: clamp(22px, 5vw, 52px);
+  overflow: hidden;
+}
+.monitoring-preview__art {
+  display: grid;
+  min-height: 210px;
+  place-items: center;
+  border: 1px solid var(--tw-border-subtle);
+  border-radius: var(--tw-radius-lg);
+  background:
+    radial-gradient(circle at 50% 40%, rgba(86, 118, 255, .18), transparent 58%),
+    var(--tw-bg-canvas);
+}
+.monitoring-preview__art svg { width: min(100%, 220px); fill: none; stroke: var(--tw-accent-primary); stroke-width: 3; }
+.monitoring-preview__art circle { fill: var(--tw-bg-surface-raised); }
+.monitoring-preview__art rect { fill: var(--tw-accent-primary); stroke: none; opacity: .7; }
+.monitoring-preview__content { max-width: 620px; }
+.monitoring-preview__content h2 { margin: 14px 0 8px; font-size: clamp(21px, 3vw, 28px); }
+.monitoring-preview__content p { line-height: 1.6; }
+.monitoring-preview__features { display: grid; gap: 10px; padding: 0; margin: 20px 0 0; list-style: none; }
+.monitoring-preview__features li { display: flex; align-items: flex-start; gap: 10px; color: var(--tw-text-secondary); }
+.monitoring-preview__features li::before { content: ""; flex: 0 0 7px; height: 7px; margin-top: 7px; border-radius: 50%; background: var(--tw-accent-primary); }
+
 .ok { color: var(--tw-status-success); }
 .bad { color: var(--tw-status-error); }
 
@@ -667,6 +695,8 @@ textarea { resize: vertical; min-height: 96px; }
   .page-header h1 { font-size: 24px; }
   .header-actions { display: none; }
   .metrics-grid { grid-template-columns: 1fr; }
+  .monitoring-preview { grid-template-columns: 1fr; gap: 20px; }
+  .monitoring-preview__art { min-height: 160px; }
   .metric-card { min-height: 118px; }
   .filter-bar { grid-template-columns: 1fr; }
   .filter-bar .button { width: 100%; }
