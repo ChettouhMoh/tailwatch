@@ -2,8 +2,14 @@ package dashboard
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -250,72 +256,412 @@ func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 // --- API: notifications ---
 
 func (s *Server) apiNotifications(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		raw, ok, _ := store.GetSetting(r.Context(), s.db, "notification_config")
-		resp := map[string]any{"configured": false}
-		if ok {
-			var stored notificationConfig
-			if json.Unmarshal([]byte(raw), &stored) == nil {
-				resp["configured"] = true
-				resp["provider"] = stored.Provider
-				// Return safe metadata only - no secrets or ciphertext
-				if stored.Provider == "webhook" {
-					resp["webhook_configured"] = stored.WebhookURL != ""
+	switch r.Method {
+	case http.MethodGet:
+		destinations, err := s.notificationDestinations(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load notification destinations")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured":   configuredDestinationCount(destinations) > 0,
+			"destinations": destinations,
+		})
+	case http.MethodPost:
+		s.saveNotificationDestination(w, r, "")
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) apiTestNotification(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		DestinationID string `json:"destination_id"`
+	}
+	if r.Body != nil && r.ContentLength > 0 {
+		if err := decodeJSON(r, &in); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+	} else if r.Body != nil && r.ContentLength < 0 {
+		if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+	}
+	id := strings.TrimSpace(in.DestinationID)
+	if id == "" {
+		destinations, err := store.ListNotificationDestinations(r.Context(), s.db, false)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load notification destinations")
+			return
+		}
+		for _, destination := range destinations {
+			if destination.Enabled {
+				if id != "" {
+					writeError(w, http.StatusBadRequest, "select a destination to test")
+					return
 				}
-				if stored.Provider == "telegram" {
-					resp["telegram_chat_id"] = stored.Telegram["chat_id"]
-				}
-				if stored.Provider == "whatsapp" {
-					resp["whatsapp_phone_number_id"] = stored.WhatsApp["phone_number_id"]
-				}
+				id = destination.ID
 			}
 		}
-		writeJSON(w, http.StatusOK, resp)
+	}
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "no enabled notification destination")
 		return
 	}
-	// Save: validate, encrypt credential and webhook URL, persist.
-	var in struct {
-		Provider   string `json:"provider"`
-		WebhookURL string `json:"webhook_url"`
-		Credential string `json:"credential"`
-		Telegram   struct {
-			ChatID string `json:"chat_id"`
-		} `json:"telegram"`
-		WhatsApp struct {
-			PhoneNumberID string `json:"phone_number_id"`
-			Recipient     string `json:"recipient"`
-			Template      string `json:"template"`
-			Language      string `json:"language"`
-			APIVersion    string `json:"api_version"`
-		} `json:"whatsapp"`
+	s.sendTestNotification(w, r, id)
+}
+
+func (s *Server) apiNotificationDestination(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/notifications/"), "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "destination not found")
+		return
 	}
+	id := parts[0]
+	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
+		s.sendTestNotification(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "enabled" && r.Method == http.MethodPatch {
+		var in struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodeJSON(r, &in); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		destination, ok, err := store.GetNotificationDestination(r.Context(), s.db, id)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load notification destination")
+			return
+		}
+		if !ok || destination.Deleted {
+			writeError(w, http.StatusNotFound, "destination not found")
+			return
+		}
+		destination.Enabled = in.Enabled
+		if err := s.send.SaveDestination(r.Context(), destination); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update notification destination")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+		return
+	}
+	if len(parts) != 1 {
+		writeError(w, http.StatusNotFound, "destination not found")
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		s.saveNotificationDestination(w, r, id)
+	case http.MethodDelete:
+		if err := s.send.RemoveDestination(r.Context(), id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "destination not found")
+			} else {
+				writeError(w, http.StatusInternalServerError, "could not remove notification destination")
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+type notificationDestinationInput struct {
+	ID         string `json:"id"`
+	Provider   string `json:"provider"`
+	Name       string `json:"name"`
+	Enabled    *bool  `json:"enabled"`
+	WebhookURL string `json:"webhook_url"`
+	Credential string `json:"credential"`
+	Telegram   struct {
+		ChatID          string `json:"chat_id"`
+		MessageThreadID string `json:"message_thread_id"`
+	} `json:"telegram"`
+	WhatsApp whatsAppInput `json:"whatsapp"`
+}
+
+type notificationDestinationConfig struct {
+	WebhookURL  string `json:"webhook_url,omitempty"`
+	WebhookHost string `json:"webhook_host,omitempty"`
+	Credential  string `json:"credential,omitempty"`
+	Telegram    struct {
+		ChatID          string `json:"chat_id"`
+		MessageThreadID string `json:"message_thread_id,omitempty"`
+	} `json:"telegram,omitempty"`
+	WhatsApp configWhatsAppConfig `json:"whatsapp,omitempty"`
+}
+
+type configWhatsAppConfig struct {
+	PhoneNumberID string `json:"phone_number_id"`
+	Recipient     string `json:"recipient"`
+	Template      string `json:"template"`
+	Language      string `json:"language"`
+	APIVersion    string `json:"api_version"`
+	MessageFormat string `json:"message_format,omitempty"`
+}
+
+func (s *Server) saveNotificationDestination(w http.ResponseWriter, r *http.Request, forcedID string) {
+	var in notificationDestinationInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	sealed, err := s.buildNotificationConfig(in.Provider, in.WebhookURL, in.Credential, in.Telegram.ChatID, in.WhatsApp)
+	provider := strings.TrimSpace(in.Provider)
+	if provider != "webhook" && provider != "telegram" && provider != "whatsapp" {
+		writeError(w, http.StatusBadRequest, "select a supported notification provider")
+		return
+	}
+	id := strings.TrimSpace(in.ID)
+	if forcedID != "" {
+		if id != "" && id != forcedID {
+			writeError(w, http.StatusBadRequest, "destination ID does not match provider")
+			return
+		}
+		id = forcedID
+	}
+	if id == "" {
+		id = provider
+	}
+	if id != provider {
+		writeError(w, http.StatusBadRequest, "destination ID must match provider")
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if len([]rune(name)) > 80 {
+		writeError(w, http.StatusBadRequest, "destination name must be 80 characters or fewer")
+		return
+	}
+	if name == "" {
+		name = destinationDisplayName(provider)
+	}
+	existing, hasExisting, err := store.GetNotificationDestination(r.Context(), s.db, id)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to load notification destination")
 		return
 	}
-	if err := store.PutSetting(r.Context(), s.db, "notification_config", sealed); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not save")
+	hasExisting = hasExisting && !existing.Deleted
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	} else if hasExisting {
+		enabled = existing.Enabled
+	}
+	var old notificationDestinationConfig
+	if hasExisting {
+		if err := json.Unmarshal([]byte(existing.Config), &old); err != nil {
+			writeError(w, http.StatusInternalServerError, "stored notification configuration is invalid")
+			return
+		}
+	}
+	stored := notificationDestinationConfig{}
+	switch provider {
+	case "webhook":
+		rawURL := strings.TrimSpace(in.WebhookURL)
+		if rawURL == "" && hasExisting && old.WebhookURL != "" {
+			stored.WebhookURL, stored.WebhookHost = old.WebhookURL, old.WebhookHost
+		} else {
+			if err := validateWebhookURL(rawURL); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			sealed, err := encryptCredential(s.master, rawURL)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "could not encrypt webhook URL")
+				return
+			}
+			parsed, _ := url.Parse(rawURL)
+			stored.WebhookURL, stored.WebhookHost = sealed, parsed.Hostname()
+		}
+	case "telegram":
+		chatID := strings.TrimSpace(in.Telegram.ChatID)
+		if chatID == "" {
+			writeError(w, http.StatusBadRequest, "Telegram requires a chat ID")
+			return
+		}
+		threadID := strings.TrimSpace(in.Telegram.MessageThreadID)
+		if threadID != "" {
+			parsed, err := strconv.ParseInt(threadID, 10, 64)
+			if err != nil || parsed <= 0 {
+				writeError(w, http.StatusBadRequest, "Telegram topic ID must be a positive integer")
+				return
+			}
+		}
+		stored.Telegram.ChatID, stored.Telegram.MessageThreadID = chatID, threadID
+		if strings.TrimSpace(in.Credential) == "" && hasExisting {
+			stored.Credential = old.Credential
+		} else {
+			token := strings.TrimSpace(in.Credential)
+			if !validBotToken(token) {
+				writeError(w, http.StatusBadRequest, "Telegram requires a valid bot token")
+				return
+			}
+			sealed, err := encryptCredential(s.master, token)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "could not encrypt Telegram token")
+				return
+			}
+			stored.Credential = sealed
+		}
+		if stored.Credential == "" {
+			writeError(w, http.StatusBadRequest, "Telegram bot token is required")
+			return
+		}
+	case "whatsapp":
+		wa := in.WhatsApp
+		if wa.APIVersion == "" && hasExisting {
+			wa.APIVersion = old.WhatsApp.APIVersion
+		}
+		if wa.APIVersion == "" {
+			wa.APIVersion = "v27.0"
+		}
+		if wa.MessageFormat == "" {
+			wa.MessageFormat = "single_message"
+		}
+		if err := validateWhatsAppInput(wa); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		stored.WhatsApp = configWhatsAppConfig{
+			PhoneNumberID: wa.PhoneNumberID, Recipient: wa.Recipient, Template: wa.Template,
+			Language: wa.Language, APIVersion: wa.APIVersion, MessageFormat: wa.MessageFormat,
+		}
+		if strings.TrimSpace(in.Credential) == "" && hasExisting {
+			stored.Credential = old.Credential
+		} else {
+			token := strings.TrimSpace(in.Credential)
+			if token == "" || strings.IndexFunc(token, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+				writeError(w, http.StatusBadRequest, "WhatsApp access token is required")
+				return
+			}
+			sealed, err := encryptCredential(s.master, token)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "could not encrypt WhatsApp token")
+				return
+			}
+			stored.Credential = sealed
+		}
+		if stored.Credential == "" {
+			writeError(w, http.StatusBadRequest, "WhatsApp access token is required")
+			return
+		}
+	}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not encode notification configuration")
 		return
 	}
-	// Update the sender manager to use the new configuration
-	if err := s.reloadSender(); err != nil {
-		writeError(w, http.StatusInternalServerError, "saved but failed to reload sender: "+err.Error())
+	destination := store.NotificationDestination{
+		ID: id, Provider: provider, Name: name, Enabled: enabled, Config: string(raw),
+	}
+	if err := s.send.SaveDestination(r.Context(), destination); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save notification destination")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved", "id": id})
 }
 
-func (s *Server) apiTestNotification(w http.ResponseWriter, r *http.Request) {
+func (s *Server) notificationDestinations(ctx context.Context) ([]map[string]any, error) {
+	destinations, err := store.ListNotificationDestinations(ctx, s.db, false)
+	if err != nil {
+		return nil, err
+	}
+	summaries, err := store.NotificationDeliverySummaries(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	byProvider := make(map[string]store.NotificationDestination, len(destinations))
+	for _, destination := range destinations {
+		byProvider[destination.Provider] = destination
+	}
+	result := make([]map[string]any, 0, 3)
+	for _, provider := range []string{"webhook", "telegram", "whatsapp"} {
+		destination, configured := byProvider[provider]
+		name := destinationDisplayName(provider)
+		response := map[string]any{
+			"id": provider, "provider": provider, "name": name, "configured": configured,
+			"enabled": false, "status": "Not configured", "metadata": map[string]string{},
+			"pending": 0, "delivered": 0,
+		}
+		if !configured {
+			result = append(result, response)
+			continue
+		}
+		if destination.Name != "" {
+			response["name"] = destination.Name
+		}
+		response["enabled"] = destination.Enabled
+		summary := summaries[destination.ID]
+		response["pending"], response["delivered"] = summary.Pending, summary.Delivered
+		if summary.LastError != "" {
+			response["status"] = "Delivery error"
+			response["last_error"] = summary.LastError
+		} else if destination.Enabled {
+			response["status"] = "Enabled"
+		} else {
+			response["status"] = "Disabled"
+		}
+		var cfg notificationDestinationConfig
+		if err := json.Unmarshal([]byte(destination.Config), &cfg); err != nil {
+			return nil, fmt.Errorf("decode destination metadata: %w", err)
+		}
+		switch provider {
+		case "webhook":
+			if cfg.WebhookHost != "" {
+				response["metadata"] = map[string]string{"host": cfg.WebhookHost}
+			}
+		case "telegram":
+			response["metadata"] = map[string]string{
+				"chat_id": cfg.Telegram.ChatID, "message_thread_id": cfg.Telegram.MessageThreadID,
+			}
+			response["credential_set"] = cfg.Credential != ""
+		case "whatsapp":
+			response["metadata"] = map[string]string{
+				"phone_number_id": cfg.WhatsApp.PhoneNumberID,
+				"recipient":       cfg.WhatsApp.Recipient, "template": cfg.WhatsApp.Template,
+				"language": cfg.WhatsApp.Language, "api_version": cfg.WhatsApp.APIVersion,
+				"message_format": cfg.WhatsApp.MessageFormat,
+			}
+			response["credential_set"] = cfg.Credential != ""
+		}
+		result = append(result, response)
+	}
+	return result, nil
+}
+
+func configuredDestinationCount(destinations []map[string]any) int {
+	count := 0
+	for _, destination := range destinations {
+		if destination["configured"] == true {
+			count++
+		}
+	}
+	return count
+}
+
+func destinationDisplayName(provider string) string {
+	switch provider {
+	case "webhook":
+		return "Webhook"
+	case "telegram":
+		return "Telegram"
+	case "whatsapp":
+		return "WhatsApp"
+	default:
+		return provider
+	}
+}
+
+func (s *Server) sendTestNotification(w http.ResponseWriter, r *http.Request, id string) {
 	e := store.Event{
 		ID: "test", TS: time.Now().UTC(), Server: "tailwatch", SSHServer: "test",
 		SSHUsername: "test", Classification: "TRUSTED", Severity: "NORMAL",
 	}
-	if err := s.send.Send(r.Context(), eventFromStore(e)); err != nil {
+	if err := s.send.SendDestination(r.Context(), id, eventFromStore(e)); err != nil {
 		writeError(w, http.StatusBadGateway, "test delivery failed")
 		return
 	}

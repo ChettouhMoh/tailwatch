@@ -91,6 +91,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/events/", s.withAuthAPI(s.apiEvent))
 	mux.HandleFunc("/api/trust", s.withAuthAPI(s.apiTrust))
 	mux.HandleFunc("/api/notifications", s.withAuthAPI(s.apiNotifications))
+	mux.HandleFunc("/api/notifications/", s.withAuthAPI(s.apiNotificationDestination))
 	mux.HandleFunc("/api/notifications/test", s.withAuthAPI(s.apiTestNotification))
 	mux.HandleFunc("/api/health", s.withAuthAPI(s.apiHealth))
 	mux.HandleFunc("/api/account/password", s.withAuthAPI(s.apiChangePassword))
@@ -141,7 +142,8 @@ func (s *Server) withAuthAPI(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
+		if r.Method == http.MethodPost || r.Method == http.MethodPut ||
+			r.Method == http.MethodPatch || r.Method == http.MethodDelete {
 			if !s.validCSRF(r) {
 				writeError(w, http.StatusForbidden, "invalid CSRF token")
 				return

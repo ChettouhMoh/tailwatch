@@ -124,6 +124,28 @@ type whatsAppInput struct {
 	Template      string `json:"template"`
 	Language      string `json:"language"`
 	APIVersion    string `json:"api_version"`
+	MessageFormat string `json:"message_format"`
+}
+
+var (
+	whatsAppDigits  = regexp.MustCompile(`^[0-9]+$`)
+	graphAPIVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+$`)
+)
+
+func validateWhatsAppInput(wa whatsAppInput) error {
+	if !whatsAppDigits.MatchString(wa.PhoneNumberID) || !whatsAppDigits.MatchString(wa.Recipient) {
+		return errors.New("WhatsApp requires a numeric phone number ID and recipient")
+	}
+	if strings.TrimSpace(wa.Template) == "" || strings.TrimSpace(wa.Language) == "" {
+		return errors.New("WhatsApp requires a template name and language")
+	}
+	if !graphAPIVersion.MatchString(wa.APIVersion) {
+		return errors.New("WhatsApp API version must use the format vN.N")
+	}
+	if wa.MessageFormat != "single_message" && wa.MessageFormat != "structured" {
+		return errors.New("WhatsApp message format is invalid")
+	}
+	return nil
 }
 
 // buildNotificationConfig validates provider settings and seals the credential and webhook URL.

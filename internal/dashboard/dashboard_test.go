@@ -439,10 +439,13 @@ func TestDashboardTemplatesAndRoutesUseExternalScripts(t *testing.T) {
 	}
 	for _, route := range []string{
 		"p==='/overview'", "p==='/events'", "p==='/trust'",
-		"p==='/notifications'", "p==='/monitoring'",
+		"p==='/notifications'",
 	} {
 		if !strings.Contains(string(appJS), route) {
 			t.Errorf("app.js does not initialize route %s", route)
+		}
+		if strings.Contains(string(appJS), "p==='/monitoring'") {
+			t.Error("Monitoring should not initialize overview health polling")
 		}
 	}
 	for _, binding := range []string{
