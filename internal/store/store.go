@@ -24,6 +24,7 @@ var migrations = []migration{
 	{version: 2, stmt: schemaV2},
 	{version: 3, stmt: schemaV3},
 	{version: 4, stmt: schemaV4},
+	{version: 5, stmt: schemaV5},
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies any
@@ -164,6 +165,37 @@ CREATE TABLE checkpoints (
 INSERT OR IGNORE INTO checkpoints(kind, data)
 SELECT kind, data FROM checkpoints_v3;
 DROP TABLE checkpoints_v3;
+`
+
+const schemaV5 = `
+CREATE TABLE notification_destinations (
+	id         TEXT PRIMARY KEY,
+	provider   TEXT NOT NULL UNIQUE,
+	name       TEXT NOT NULL DEFAULT '',
+	enabled    INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+	deleted    INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+	config     TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE notification_deliveries (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	event_id         TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+	destination_id   TEXT NOT NULL,
+	state            TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'cancelled')),
+	attempts         INTEGER NOT NULL DEFAULT 0,
+	last_error       TEXT NOT NULL DEFAULT '',
+	next_attempt_at  INTEGER NOT NULL DEFAULT 0,
+	claimed_by       TEXT NOT NULL DEFAULT '',
+	claim_until      INTEGER NOT NULL DEFAULT 0,
+	created_at       INTEGER NOT NULL,
+	updated_at       INTEGER NOT NULL,
+	UNIQUE (event_id, destination_id)
+);
+CREATE INDEX idx_notification_deliveries_pending
+	ON notification_deliveries(state, next_attempt_at, claim_until, id);
+CREATE INDEX idx_notification_deliveries_destination
+	ON notification_deliveries(destination_id, state, updated_at);
 `
 
 // ErrNoAdmin indicates the dashboard administrator has not been created yet.

@@ -24,6 +24,11 @@ func workerTestDB(t *testing.T) (context.Context, *sqlDB) {
 
 func appendWorkerEvents(t *testing.T, ctx context.Context, db *sqlDB, count int) []string {
 	t.Helper()
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{
+		ID: "test", Provider: "test", Enabled: true, Config: `{}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	ids := make([]string, 0, count)
 	for i := 0; i < count; i++ {
 		id := "worker-" + string(rune('a'+i))
@@ -35,14 +40,18 @@ func appendWorkerEvents(t *testing.T, ctx context.Context, db *sqlDB, count int)
 	return ids
 }
 
-func TestDeliveryWorkerDrainsBacklog(t *testing.T) {
+func testDeliveryWorker(db *sqlDB, sender DestinationSender) *DestinationDeliveryWorker {
+	return NewDestinationDeliveryWorker(db, sender, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func TestDestinationDeliveryWorkerDrainsBacklog(t *testing.T) {
 	ctx, db := workerTestDB(t)
 	appendWorkerEvents(t, ctx, db, 3)
 	var sent []string
-	w := NewDeliveryWorker(db, func(ctx context.Context, e events.Event) error {
-		sent = append(sent, e.ID)
+	w := testDeliveryWorker(db, func(_ context.Context, destination string, e events.Event) error {
+		sent = append(sent, destination+":"+e.ID)
 		return nil
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	})
 	w.processPending(ctx)
 	if len(sent) != 3 {
 		t.Fatalf("sent=%v", sent)
@@ -53,153 +62,155 @@ func TestDeliveryWorkerDrainsBacklog(t *testing.T) {
 	}
 }
 
-func TestDeliveryWorkerFailureDoesNotBlockLaterAndRetries(t *testing.T) {
+func TestDestinationDeliveryWorkerRetriesOnlyFailedDestination(t *testing.T) {
 	ctx, db := workerTestDB(t)
-	ids := appendWorkerEvents(t, ctx, db, 3)
-	var sent []string
-	failSecond := true
-	w := NewDeliveryWorker(db, func(ctx context.Context, e events.Event) error {
-		sent = append(sent, e.ID)
-		if failSecond && e.ID == ids[1] {
-			return errors.New("temporary failure")
-		}
-		return nil
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	w.processPending(ctx)
-	pending, err := PendingCount(ctx, db)
-	if err != nil || pending != 1 {
-		t.Fatalf("pending=%d err=%v sent=%v", pending, err, sent)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE outbox SET next_attempt_at = 0 WHERE event_id = ?`, ids[1]); err != nil {
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{ID: "telegram", Provider: "telegram", Enabled: true, Config: `{}`}); err != nil {
 		t.Fatal(err)
 	}
-	failSecond = false
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{ID: "whatsapp", Provider: "whatsapp", Enabled: true, Config: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Append(ctx, db, AppendTx{Event: sampleEvent("multi", time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+	failWhatsApp := true
+	var telegramSends, whatsappSends int
+	w := testDeliveryWorker(db, func(_ context.Context, destination string, _ events.Event) error {
+		switch destination {
+		case "telegram":
+			telegramSends++
+		case "whatsapp":
+			whatsappSends++
+			if failWhatsApp {
+				return errors.New("temporary failure")
+			}
+		}
+		return nil
+	})
 	w.processPending(ctx)
+	if telegramSends != 1 || whatsappSends != 1 {
+		t.Fatalf("first attempts Telegram=%d WhatsApp=%d", telegramSends, whatsappSends)
+	}
+	pending, err := PendingCount(ctx, db)
+	if err != nil || pending != 1 {
+		t.Fatalf("pending=%d err=%v", pending, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE notification_deliveries SET next_attempt_at = 0 WHERE destination_id = 'whatsapp'`); err != nil {
+		t.Fatal(err)
+	}
+	failWhatsApp = false
+	w.processPending(ctx)
+	if telegramSends != 1 || whatsappSends != 2 {
+		t.Fatalf("retry resent successful provider: Telegram=%d WhatsApp=%d", telegramSends, whatsappSends)
+	}
 	pending, err = PendingCount(ctx, db)
 	if err != nil || pending != 0 {
 		t.Fatalf("pending after retry=%d err=%v", pending, err)
 	}
-	var eventCount, outboxCount int
-	db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&eventCount)
-	db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&outboxCount)
-	if eventCount != 3 || outboxCount != 3 {
-		t.Fatalf("duplicate rows: events=%d outbox=%d", eventCount, outboxCount)
+}
+
+func TestDestinationSnapshotDisableRemoveAndNoHistoricalFanout(t *testing.T) {
+	ctx, db := workerTestDB(t)
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{ID: "telegram", Provider: "telegram", Enabled: true, Config: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Append(ctx, db, AppendTx{Event: sampleEvent("before", time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{ID: "whatsapp", Provider: "whatsapp", Enabled: true, Config: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	var oldWhatsApp int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_deliveries WHERE event_id = 'before' AND destination_id = 'whatsapp'`).Scan(&oldWhatsApp); err != nil || oldWhatsApp != 0 {
+		t.Fatalf("new destination received historical event: count=%d err=%v", oldWhatsApp, err)
+	}
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{ID: "telegram", Provider: "telegram", Enabled: false, Config: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Append(ctx, db, AppendTx{Event: sampleEvent("after-disable", time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+	var disabledJobs int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_deliveries WHERE event_id = 'after-disable' AND destination_id = 'telegram'`).Scan(&disabledJobs); err != nil || disabledJobs != 0 {
+		t.Fatalf("disabled provider enqueued: count=%d err=%v", disabledJobs, err)
+	}
+	var cancelled int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_deliveries WHERE destination_id = 'telegram' AND state = 'cancelled'`).Scan(&cancelled); err != nil || cancelled != 1 {
+		t.Fatalf("pending delivery was not cancelled: count=%d err=%v", cancelled, err)
+	}
+	if err := RemoveNotificationDestination(ctx, db, "whatsapp"); err != nil {
+		t.Fatal(err)
+	}
+	var removedState string
+	if err := db.QueryRowContext(ctx, `SELECT state FROM notification_deliveries WHERE destination_id = 'whatsapp'`).Scan(&removedState); err != nil || removedState != "cancelled" {
+		t.Fatalf("removed delivery state=%q err=%v", removedState, err)
 	}
 }
 
-func TestDeliveryWorkerNoPrematureAcknowledgement(t *testing.T) {
+func TestDeliveryClaimSafetyAndRetryState(t *testing.T) {
 	ctx, db := workerTestDB(t)
 	appendWorkerEvents(t, ctx, db, 1)
-	w := NewDeliveryWorker(db, func(ctx context.Context, e events.Event) error {
-		var delivered int
-		if err := db.QueryRow(`SELECT delivered FROM outbox WHERE event_id = ?`, e.ID).Scan(&delivered); err != nil {
-			t.Fatal(err)
-		}
-		if delivered != 0 {
-			t.Fatalf("outbox acknowledged before send returned: %d", delivered)
-		}
-		return nil
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	w.processPending(ctx)
-	var delivered int
-	db.QueryRow(`SELECT delivered FROM outbox`).Scan(&delivered)
-	if delivered != 1 {
-		t.Fatalf("delivered=%d, want 1", delivered)
-	}
-}
-
-func TestClaimTokenSafety(t *testing.T) {
-	ctx, db := workerTestDB(t)
-	appendWorkerEvents(t, ctx, db, 1)
-	a, err := ClaimOutbox(ctx, db, "worker-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE outbox SET claim_until = 0 WHERE id = ?`, a.ID); err != nil {
-		t.Fatal(err)
-	}
-	b, err := ClaimOutbox(ctx, db, "worker-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.ClaimedBy == b.ClaimedBy {
-		t.Fatal("claim tokens reused")
-	}
-	if err := MarkDelivered(ctx, db, a.ID, a.ClaimedBy); err == nil {
-		t.Fatal("stale worker acknowledged reclaimed item")
-	}
-	if err := MarkFailed(ctx, db, a.ID, a.ClaimedBy, "stale", a.Attempts); err == nil {
-		t.Fatal("stale worker failed reclaimed item")
-	}
-	if err := MarkDelivered(ctx, db, b.ID, b.ClaimedBy); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestReleaseClaimAfterCancellation(t *testing.T) {
-	ctx, db := workerTestDB(t)
-	appendWorkerEvents(t, ctx, db, 1)
-	item, err := ClaimOutbox(ctx, db, "worker")
-	if err != nil {
-		t.Fatal(err)
-	}
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	w := NewDeliveryWorker(db, func(context.Context, events.Event) error { return nil },
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-	w.releaseClaim(item)
-	var claimed string
-	if err := db.QueryRow(`SELECT claimed_by FROM outbox WHERE id = ?`, item.ID).Scan(&claimed); err != nil {
-		t.Fatal(err)
-	}
-	if claimed != "" {
-		t.Fatalf("claim not released: %q", claimed)
-	}
-	_ = canceled
-}
-
-func TestDeliveryRetryAttemptAndClearError(t *testing.T) {
-	ctx, db := workerTestDB(t)
-	appendWorkerEvents(t, ctx, db, 1)
-	item, err := ClaimOutbox(ctx, db, "worker")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if item.Attempts != 1 {
-		t.Fatalf("attempt=%d, want 1", item.Attempts)
+	item, err := ClaimNotificationDelivery(ctx, db)
+	if err != nil || item.ID == 0 || item.Attempts != 1 {
+		t.Fatalf("claim=%+v err=%v", item, err)
 	}
 	before := time.Now().Unix()
-	if err := MarkFailed(ctx, db, item.ID, item.ClaimedBy, "temporary", item.Attempts); err != nil {
+	if err := MarkNotificationFailed(ctx, db, item, "temporary"); err != nil {
 		t.Fatal(err)
 	}
 	var attempts int
 	var nextAttempt int64
 	var lastError string
-	if err := db.QueryRow(`SELECT attempts, next_attempt_at, last_error FROM outbox WHERE id = ?`, item.ID).Scan(&attempts, &nextAttempt, &lastError); err != nil {
+	if err := db.QueryRowContext(ctx, `
+		SELECT attempts, next_attempt_at, last_error FROM notification_deliveries WHERE id = ?`, item.ID).
+		Scan(&attempts, &nextAttempt, &lastError); err != nil {
 		t.Fatal(err)
 	}
 	if attempts != 1 || lastError != "temporary" || nextAttempt < before+2 || nextAttempt > before+3 {
 		t.Fatalf("attempts=%d next=%d error=%q", attempts, nextAttempt, lastError)
 	}
-	if _, err := db.Exec(`UPDATE outbox SET next_attempt_at = 0 WHERE id = ?`, item.ID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE notification_deliveries SET next_attempt_at = 0, claim_until = 0 WHERE id = ?`, item.ID); err != nil {
 		t.Fatal(err)
 	}
-	retry, err := ClaimOutbox(ctx, db, "worker")
+	retry, err := ClaimNotificationDelivery(ctx, db)
+	if err != nil || retry.Attempts != 2 {
+		t.Fatalf("retry=%+v err=%v", retry, err)
+	}
+	if err := MarkNotificationDelivered(ctx, db, item); err == nil {
+		t.Fatal("stale claim acknowledged delivery")
+	}
+	if err := MarkNotificationDelivered(ctx, db, retry); err != nil {
+		t.Fatal(err)
+	}
+	var state, clearedError string
+	if err := db.QueryRowContext(ctx, `SELECT state, last_error FROM notification_deliveries WHERE id = ?`, retry.ID).Scan(&state, &clearedError); err != nil {
+		t.Fatal(err)
+	}
+	if state != "delivered" || clearedError != "" {
+		t.Fatalf("state=%s error=%q", state, clearedError)
+	}
+}
+
+func TestDisablingCancelsClaimedDelivery(t *testing.T) {
+	ctx, db := workerTestDB(t)
+	appendWorkerEvents(t, ctx, db, 1)
+	item, err := ClaimNotificationDelivery(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if retry.Attempts != 2 {
-		t.Fatalf("retry attempt=%d, want 2", retry.Attempts)
-	}
-	if err := MarkDelivered(ctx, db, retry.ID, retry.ClaimedBy); err != nil {
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{
+		ID: "test", Provider: "test", Enabled: false, Config: `{}`,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	var delivered int
-	var clearedError string
-	if err := db.QueryRow(`SELECT delivered, last_error FROM outbox WHERE id = ?`, retry.ID).Scan(&delivered, &clearedError); err != nil {
+	if err := MarkNotificationFailed(ctx, db, item, "late failure"); err == nil {
+		t.Fatal("cancelled claim accepted failure")
+	}
+	var state string
+	if err := db.QueryRowContext(ctx, `SELECT state FROM notification_deliveries WHERE id = ?`, item.ID).Scan(&state); err != nil {
 		t.Fatal(err)
 	}
-	if delivered != 1 || clearedError != "" {
-		t.Fatalf("delivered=%d error=%q", delivered, clearedError)
+	if state != "cancelled" {
+		t.Fatalf("state=%q, want cancelled", state)
 	}
 }

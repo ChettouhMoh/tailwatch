@@ -130,12 +130,17 @@ func TestAppendFailureDoesNotAdvanceCheckpoint(t *testing.T) {
 func TestAppendDeduplicatesAndAdvancesCheckpoint(t *testing.T) {
 	ctx, db := newTestDB(t)
 	now := time.Now().UTC()
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{
+		ID: "telegram", Provider: "telegram", Enabled: true, Config: `{}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	inserted, err := Append(ctx, db, AppendTx{Event: sampleEvent("e1", now), CheckpointKind: "journal", Checkpoint: `{"cursor":"c1"}`})
 	if err != nil || !inserted {
 		t.Fatalf("first append inserted=%v err=%v", inserted, err)
 	}
-	// Duplicate id must not insert a second row or outbox entry.
+	// Duplicate id must not insert a second event or destination delivery.
 	inserted, err = Append(ctx, db, AppendTx{Event: sampleEvent("e1", now), CheckpointKind: "journal", Checkpoint: `{"cursor":"c2"}`})
 	if err != nil || inserted {
 		t.Fatalf("duplicate inserted=%v err=%v", inserted, err)
@@ -145,9 +150,9 @@ func TestAppendDeduplicatesAndAdvancesCheckpoint(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("expected 1 event, got %d", n)
 	}
-	db.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox`).Scan(&n)
+	db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_deliveries`).Scan(&n)
 	if n != 1 {
-		t.Fatalf("expected 1 outbox row, got %d", n)
+		t.Fatalf("expected 1 notification delivery, got %d", n)
 	}
 	cp, ok, _ := GetCheckpoint(ctx, db, "journal")
 	if !ok || cp != `{"cursor":"c2"}` {
@@ -182,18 +187,26 @@ func TestQueryAndStats(t *testing.T) {
 	}
 }
 
-func TestOutboxLifecycle(t *testing.T) {
+func TestNotificationDeliveryLifecycle(t *testing.T) {
 	ctx, db := newTestDB(t)
+	if err := SaveNotificationDestination(ctx, db, NotificationDestination{
+		ID: "telegram", Provider: "telegram", Enabled: true, Config: `{}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	Append(ctx, db, AppendTx{Event: sampleEvent("e1", time.Now())})
 
-	item, err := ClaimOutbox(ctx, db, "test-worker")
+	item, err := ClaimNotificationDelivery(ctx, db)
 	if err != nil || item.ID == 0 {
 		t.Fatalf("claim err=%v id=%d", err, item.ID)
 	}
 	if item.Attempts != 1 {
 		t.Fatalf("expected attempt increment, got %d", item.Attempts)
 	}
-	if err := MarkDelivered(ctx, db, item.ID, item.ClaimedBy); err != nil {
+	if item.Destination != "telegram" {
+		t.Fatalf("destination=%q, want telegram", item.Destination)
+	}
+	if err := MarkNotificationDelivered(ctx, db, item); err != nil {
 		t.Fatal(err)
 	}
 	pending, _ := PendingCount(ctx, db)

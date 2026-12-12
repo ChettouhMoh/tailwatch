@@ -27,8 +27,8 @@ type Event struct {
 	Raw            string
 }
 
-// AppendTx describes the atomic write of one event: the event row, its outbox
-// entry, and the source checkpoint all commit together so a crash can never
+// AppendTx describes the atomic write of one event, its destination deliveries,
+// and the source checkpoint all commit together so a crash can never
 // advance the cursor past an event that was not persisted.
 type AppendTx struct {
 	Event          Event
@@ -36,8 +36,8 @@ type AppendTx struct {
 	Checkpoint     string // opaque checkpoint blob; empty to leave unchanged
 }
 
-// Append atomically stores an event, enqueues it for delivery, and advances the
-// source checkpoint. Duplicate event IDs are ignored for the event and outbox
+// Append atomically stores an event, snapshots enabled destinations into
+// independent delivery rows, and advances the source checkpoint. Duplicate event IDs are ignored for the event and deliveries
 // rows but still advance the checkpoint. Returns true if a new event was stored.
 func Append(ctx context.Context, db *sql.DB, a AppendTx) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
@@ -62,9 +62,15 @@ func Append(ctx context.Context, db *sql.DB, a AppendTx) (bool, error) {
 	}
 	inserted, _ := res.RowsAffected()
 	if inserted > 0 {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO outbox (event_id, created_at) VALUES (?, ?)`,
-			a.Event.ID, time.Now().Unix()); err != nil {
+		now := time.Now().Unix()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO notification_deliveries
+				(event_id, destination_id, state, created_at, updated_at)
+			SELECT ?, id, 'pending', ?, ?
+			FROM notification_destinations
+			WHERE enabled = 1 AND deleted = 0
+			ON CONFLICT(event_id, destination_id) DO NOTHING`,
+			a.Event.ID, now, now); err != nil {
 			return false, err
 		}
 	}

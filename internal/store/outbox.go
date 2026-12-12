@@ -147,28 +147,6 @@ func MarkFailed(ctx context.Context, db *sql.DB, id int64, workerID, msg string,
 	return nil
 }
 
-// PendingCount returns the number of undelivered outbox items.
-func PendingCount(ctx context.Context, db *sql.DB) (int, error) {
-	var n int
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox WHERE delivered = 0`).Scan(&n)
-	return n, err
-}
-
-// LastDeliveryError returns the most recent outbox error, if any.
-func LastDeliveryError(ctx context.Context, db *sql.DB) (string, bool, error) {
-	var msg string
-	err := db.QueryRowContext(ctx,
-		`SELECT last_error FROM outbox WHERE delivered = 0 AND last_error <> '' ORDER BY id DESC LIMIT 1`).
-		Scan(&msg)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return msg, true, nil
-}
-
 // Backoff computes a retry delay after n attempts with capped exponential growth.
 func Backoff(attempts int) time.Duration {
 	const base = 2 * time.Second
