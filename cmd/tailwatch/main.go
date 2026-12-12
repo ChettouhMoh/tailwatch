@@ -195,7 +195,9 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 	}
 	cfg.UpdateTrust(trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs)
 
-	maybeMigrateNotification(ctx, db, master, cfg)
+	if err := maybeMigrateNotification(ctx, db, master, cfg); err != nil {
+		return fmt.Errorf("migrate notification configuration: %w", err)
+	}
 
 	// Create shared SenderManager for both DeliveryWorker and Dashboard
 	senderMgr := notifier.NewSenderManager(db, master, cfg)

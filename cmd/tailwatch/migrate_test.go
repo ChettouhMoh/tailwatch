@@ -25,7 +25,9 @@ func TestMigrateLegacyNotificationEncryptsCredential(t *testing.T) {
 	cfg.Notification.Provider = "telegram"
 	cfg.Notification.Telegram.ChatID = "42"
 
-	maybeMigrateNotification(context.Background(), db, master, cfg)
+	if err := maybeMigrateNotification(context.Background(), db, master, cfg); err != nil {
+		t.Fatal(err)
+	}
 
 	raw, ok, _ := store.GetSetting(context.Background(), db, "notification_config")
 	if !ok {
@@ -57,7 +59,9 @@ func TestMigrateSkipsStdoutAndExisting(t *testing.T) {
 	master, _ := crypto.NewMasterKey()
 
 	// stdout provider is a no-op.
-	maybeMigrateNotification(context.Background(), db, master, &config.Config{})
+	if err := maybeMigrateNotification(context.Background(), db, master, &config.Config{}); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok, _ := store.GetSetting(context.Background(), db, "notification_config"); ok {
 		t.Fatal("stdout should not migrate")
 	}
@@ -65,7 +69,9 @@ func TestMigrateSkipsStdoutAndExisting(t *testing.T) {
 	store.PutSetting(context.Background(), db, "notification_config", `{"provider":"webhook"}`)
 	cfg := &config.Config{}
 	cfg.Notification.Provider = "telegram"
-	maybeMigrateNotification(context.Background(), db, master, cfg)
+	if err := maybeMigrateNotification(context.Background(), db, master, cfg); err != nil {
+		t.Fatal(err)
+	}
 	raw, _, _ := store.GetSetting(context.Background(), db, "notification_config")
 	if raw != `{"provider":"webhook"}` {
 		t.Fatalf("existing config overwritten: %s", raw)
