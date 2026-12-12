@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"tailwatch/internal/crypto"
 	"tailwatch/internal/events"
@@ -55,9 +56,34 @@ func validateTrust(t trustConfig) error {
 			return errors.New("trusted_device_ids require nonempty values without surrounding whitespace")
 		}
 	}
+	ips := make(map[netip.Addr]struct{}, len(t.TrustedIPs))
 	for _, s := range t.TrustedIPs {
-		if _, err := netip.ParseAddr(strings.TrimSpace(s)); err != nil {
+		ip, err := netip.ParseAddr(strings.TrimSpace(s))
+		if err != nil || ip.Zone() != "" {
 			return fmt.Errorf("invalid trusted IP %q", s)
+		}
+		ip = ip.Unmap()
+		if _, exists := ips[ip]; exists {
+			return fmt.Errorf("duplicate trusted IP %q", s)
+		}
+		ips[ip] = struct{}{}
+	}
+	labels := make(map[string]struct{}, len(t.TrustedIPLabels))
+	for rawIP, label := range t.TrustedIPLabels {
+		ip, err := netip.ParseAddr(rawIP)
+		if err != nil || ip.Zone() != "" {
+			return fmt.Errorf("invalid trusted IP label key %q", rawIP)
+		}
+		ip = ip.Unmap()
+		if _, ok := ips[ip]; !ok {
+			return fmt.Errorf("trusted IP label %q has no matching trusted IP", rawIP)
+		}
+		if _, exists := labels[ip.String()]; exists {
+			return fmt.Errorf("duplicate trusted IP label key %q", ip)
+		}
+		labels[ip.String()] = struct{}{}
+		if strings.TrimSpace(label) != label || label == "" || utf8.RuneCountInString(label) > 80 {
+			return fmt.Errorf("trusted IP label for %q must be 1-80 characters without surrounding whitespace", rawIP)
 		}
 	}
 	return nil
@@ -85,11 +111,11 @@ func decryptCredential(master []byte, sealed string) (string, error) {
 
 // notificationConfig is the stored integration (credential and webhook URL sealed).
 type notificationConfig struct {
-	Provider     string            `json:"provider"`
-	WebhookURL   string            `json:"webhook_url,omitempty"`   // encrypted
-	Telegram     map[string]string `json:"telegram,omitempty"`
-	WhatsApp     map[string]string `json:"whatsapp,omitempty"`
-	Credential   string            `json:"credential,omitempty"`    // encrypted
+	Provider   string            `json:"provider"`
+	WebhookURL string            `json:"webhook_url,omitempty"` // encrypted
+	Telegram   map[string]string `json:"telegram,omitempty"`
+	WhatsApp   map[string]string `json:"whatsapp,omitempty"`
+	Credential string            `json:"credential,omitempty"` // encrypted
 }
 
 type whatsAppInput struct {

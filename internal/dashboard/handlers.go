@@ -174,18 +174,34 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 // --- API: trust ---
 
 type trustConfig struct {
-	TrustedUsers     []string `json:"trusted_users"`
-	TrustedDeviceIDs []string `json:"trusted_device_ids"`
-	TrustedIPs       []string `json:"trusted_ips"`
+	TrustedUsers     []string          `json:"trusted_users"`
+	TrustedDeviceIDs []string          `json:"trusted_device_ids"`
+	TrustedIPs       []string          `json:"trusted_ips"`
+	TrustedIPLabels  map[string]string `json:"trusted_ip_labels"`
 }
 
 func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		trust := s.cfg.TrustSnapshot()
+		trust, ok, err := store.GetTrustConfig(r.Context(), s.db)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load trust configuration")
+			return
+		}
+		if !ok {
+			snapshot := s.cfg.TrustSnapshot()
+			trust = store.TrustConfig{
+				TrustedUsers: snapshot.TrustedUsers, TrustedDeviceIDs: snapshot.TrustedDeviceIDs,
+				TrustedIPs: snapshot.TrustedIPs,
+			}
+		}
+		if trust.TrustedIPLabels == nil {
+			trust.TrustedIPLabels = map[string]string{}
+		}
 		writeJSON(w, http.StatusOK, trustConfig{
 			TrustedUsers:     trust.TrustedUsers,
 			TrustedDeviceIDs: trust.TrustedDeviceIDs,
 			TrustedIPs:       ipStrings(trust.TrustedIPs),
+			TrustedIPLabels:  trust.TrustedIPLabels,
 		})
 		return
 	}
@@ -205,7 +221,25 @@ func (s *Server) apiTrust(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trustMu.Lock()
 	defer s.trustMu.Unlock()
-	if err := store.PutTrustConfig(r.Context(), s.db, in.TrustedUsers, in.TrustedDeviceIDs, ips); err != nil {
+	if in.TrustedIPLabels == nil {
+		if existing, ok, err := store.GetTrustConfig(r.Context(), s.db); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load existing trust configuration")
+			return
+		} else if ok {
+			keep := make(map[string]struct{}, len(ips))
+			for _, ip := range ips {
+				keep[ip.String()] = struct{}{}
+			}
+			in.TrustedIPLabels = make(map[string]string)
+			for ip, label := range existing.TrustedIPLabels {
+				if _, ok := keep[ip]; ok {
+					in.TrustedIPLabels[ip] = label
+				}
+			}
+		}
+	}
+	if err := store.PutTrustConfigWithLabels(r.Context(), s.db, in.TrustedUsers,
+		in.TrustedDeviceIDs, ips, in.TrustedIPLabels); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to persist trust configuration")
 		return
 	}

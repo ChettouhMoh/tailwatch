@@ -59,7 +59,6 @@ async function loadEvents(){
       '</tr>'
     ).join('');
     body.innerHTML=rows||'<tr><td colspan="9"><div class="loading-state muted">No matching SSH events</div></td></tr>';
-    body.querySelectorAll('tr[data-id]').forEach(tr=>tr.onclick=()=>showEvent(tr.dataset.id));
   }catch(e){
     body.innerHTML='<tr><td colspan="9"><div class="loading-state bad">'+esc(e.message)+'</div></td></tr>';
   }
@@ -74,7 +73,7 @@ async function showEvent(id){
     const e=await api('/api/events/'+encodeURIComponent(id));
     box.innerHTML=
       '<div class="detail-header"><div><p class="eyebrow">Event record</p><h2>'+esc(e.ID)+'</h2></div>'+
-      '<button type="button" class="detail-close" aria-label="Close event detail" onclick="closeEvent()">×</button></div>'+
+      '<button type="button" class="detail-close" aria-label="Close event detail">×</button></div>'+
       '<dl class="detail-grid">'+
       detailRow('Timestamp',fmt(e.TS),true)+
       detailRow('Server',e.Server||'—',true)+
@@ -91,7 +90,7 @@ async function showEvent(id){
       detailRow('Reason',e.Reason||'—',false)+
       '</dl>';
   }catch(e){
-    box.innerHTML='<div class="detail-header"><h2>Event unavailable</h2><button type="button" class="detail-close" onclick="closeEvent()">×</button></div><p class="bad">'+esc(e.message)+'</p>';
+    box.innerHTML='<div class="detail-header"><h2>Event unavailable</h2><button type="button" class="detail-close" aria-label="Close event detail">×</button></div><p class="bad">'+esc(e.message)+'</p>';
   }
 }
 
@@ -162,20 +161,155 @@ function healthRow(label,value,mono){
 async function loadTrust(){
   try{
     const t=await api('/api/trust');
-    document.getElementById('trust_users').value=(t.trusted_users||[]).join('\n');
-    document.getElementById('trust_devices').value=(t.trusted_device_ids||[]).join('\n');
-    document.getElementById('trust_ips').value=(t.trusted_ips||[]).join('\n');
+    renderTrustList('users',t.trusted_users||[]);
+    renderTrustList('devices',t.trusted_device_ids||[]);
+    const labels=t.trusted_ip_labels||{};
+    renderTrustList('ips',(t.trusted_ips||[]).map(ip=>({ip,label:labels[ip]||''})));
   }catch(e){toast(e.message,'error')}
 }
 
+function trustList(kind){
+  return document.querySelector('[data-trust-list="'+kind+'"]');
+}
+
+function renderTrustList(kind,entries){
+  const list=trustList(kind);
+  if(!list)return;
+  list.replaceChildren();
+  if(entries.length===0){
+    const empty=document.createElement('p');
+    empty.className='trust-empty';
+    empty.textContent=kind==='ips'?'No trusted IP addresses yet.':(kind==='users'?'No trusted users yet.':'No trusted device IDs yet.');
+    list.appendChild(empty);
+    return;
+  }
+  entries.forEach(entry=>addTrustEntry(kind,entry));
+}
+
+function addTrustEntry(kind,entry){
+  const list=trustList(kind);
+  if(!list)return;
+  const empty=list.querySelector('.trust-empty');
+  if(empty)empty.remove();
+  const row=document.createElement('div');
+  row.className='trust-entry'+(kind==='ips'?'':' trust-entry--single');
+  if(kind==='ips'){
+    const label=document.createElement('input');
+    label.type='text';
+    label.className='trust-entry__label';
+    label.setAttribute('aria-label','Friendly name (optional)');
+    label.placeholder='Friendly name (optional)';
+    label.value=entry.label||'';
+    const ip=document.createElement('input');
+    ip.type='text';
+    ip.className='trust-entry__ip';
+    ip.setAttribute('aria-label','IP address');
+    ip.placeholder='IPv4 or IPv6 address';
+    ip.autocomplete='off';
+    ip.spellcheck=false;
+    ip.value=entry.ip||'';
+    row.append(label,ip);
+  }else{
+    const input=document.createElement('input');
+    input.type='text';
+    input.className='trust-entry__value';
+    input.setAttribute('aria-label',kind==='users'?'Tailscale user login or email':'Tailscale device ID');
+    input.placeholder=kind==='users'?'user@example.com':'Device ID';
+    input.value=entry||'';
+    row.appendChild(input);
+  }
+  const remove=document.createElement('button');
+  remove.type='button';
+  remove.className='trust-remove';
+  remove.dataset.trustRemove='';
+  remove.setAttribute('aria-label','Remove entry');
+  remove.textContent='Remove';
+  row.appendChild(remove);
+  list.appendChild(row);
+}
+
+function normalizeIP(value){
+  const input=value.trim().toLowerCase();
+  if(!input||input.includes('%'))return null;
+  if(!input.includes(':')){
+    const parts=input.split('.');
+    if(parts.length!==4)return null;
+    const numbers=[];
+    for(const part of parts){
+      if(!/^\d{1,3}$/.test(part))return null;
+      const number=Number(part);
+      if(number>255)return null;
+      numbers.push(String(number));
+    }
+    return numbers.join('.');
+  }
+  let address=input;
+  const ipv4Match=address.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if(ipv4Match){
+    const ipv4=normalizeIP(ipv4Match[1]);
+    if(!ipv4)return null;
+    const octets=ipv4.split('.').map(Number);
+    const replacement=[((octets[0]<<8)|octets[1]).toString(16),((octets[2]<<8)|octets[3]).toString(16)].join(':');
+    address=address.slice(0,ipv4Match.index)+replacement;
+  }
+  if((address.match(/::/g)||[]).length>1)return null;
+  const compressed=address.includes('::');
+  const sections=address.split('::');
+  const left=sections[0]?sections[0].split(':'):[];
+  const right=compressed&&sections[1]?sections[1].split(':'):[];
+  const groups=[...left,...right];
+  if(groups.some(group=>! /^[0-9a-f]{1,4}$/.test(group)))return null;
+  if(compressed?groups.length>=8:groups.length!==8)return null;
+  const values=compressed?[...left,...Array(8-groups.length).fill('0'),...right]:left;
+  let bestStart=-1,bestLength=1;
+  for(let i=0;i<8;){
+    if(values[i]!=='0'){i++;continue}
+    let end=i;
+    while(end<8&&values[end]==='0')end++;
+    if(end-i>bestLength){bestStart=i;bestLength=end-i}
+    i=end;
+  }
+  if(bestStart<0)return values.join(':');
+  const before=values.slice(0,bestStart).join(':');
+  const after=values.slice(bestStart+bestLength).join(':');
+  return before+'::'+after;
+}
+
+function collectTrust(){
+  const users=[];
+  trustList('users').querySelectorAll('.trust-entry__value').forEach(input=>{
+    const value=input.value.trim();
+    if(value)users.push(value);
+  });
+  const devices=[];
+  trustList('devices').querySelectorAll('.trust-entry__value').forEach(input=>{
+    const value=input.value.trim();
+    if(value)devices.push(value);
+  });
+  const ips=[];
+  const labels={};
+  const seen=new Set();
+  for(const row of trustList('ips').querySelectorAll('.trust-entry')){
+    const rawIP=row.querySelector('.trust-entry__ip').value.trim();
+    const label=row.querySelector('.trust-entry__label').value.trim();
+    if(!rawIP&&!label)continue;
+    const ip=normalizeIP(rawIP);
+    if(!ip)throw new Error('Enter a valid IPv4 or IPv6 address for each IP entry.');
+    if(seen.has(ip))throw new Error('Duplicate trusted IP address: '+ip);
+    seen.add(ip);
+    if(Array.from(label).length>80)throw new Error('Friendly names must be 80 characters or fewer.');
+    ips.push(ip);
+    if(label)labels[ip]=label;
+  }
+  return {trusted_users:users,trusted_device_ids:devices,trusted_ips:ips,trusted_ip_labels:labels};
+}
+
 async function saveTrust(){
-  const split=v=>v.split('\n').map(s=>s.trim()).filter(Boolean);
-  const body={
-    trusted_users:split(document.getElementById('trust_users').value),
-    trusted_device_ids:split(document.getElementById('trust_devices').value),
-    trusted_ips:split(document.getElementById('trust_ips').value)
-  };
-  try{await api('/api/trust',{method:'POST',body:JSON.stringify(body)});toast('Trust configuration saved','success')}catch(e){toast(e.message,'error')}
+  try{
+    const body=collectTrust();
+    await api('/api/trust',{method:'POST',body:JSON.stringify(body)});
+    toast('Trust configuration saved','success');
+  }catch(e){toast(e.message,'error')}
 }
 
 async function loadNotifications(){
@@ -189,6 +323,7 @@ async function loadNotifications(){
   }catch(e){
     const status=document.getElementById('notif_status');
     if(status){status.textContent='Unavailable';status.className='status-pill status-pill--error'}
+    toast(e.message,'error');
   }
 }
 
@@ -238,4 +373,61 @@ document.addEventListener('DOMContentLoaded',()=>{
   if(p==='/events')loadEvents();
   if(p==='/trust')loadTrust();
   if(p==='/notifications')loadNotifications();
+  if(p==='/monitoring')loadOverview();
+  const applyFilters=document.getElementById('apply_event_filters');
+  if(applyFilters)applyFilters.addEventListener('click',loadEvents);
+  const eventsBody=document.getElementById('events_body');
+  if(eventsBody)eventsBody.addEventListener('click',event=>{
+    const row=event.target.closest('tr[data-id]');
+    if(row)showEvent(row.dataset.id);
+  });
+  const eventDetail=document.getElementById('event_detail');
+  if(eventDetail)eventDetail.addEventListener('click',event=>{
+    if(event.target.closest('.detail-close'))closeEvent();
+  });
+  const trustRoot=document.getElementById('trust_panel_ips');
+  if(trustRoot){
+    const tabs=Array.from(document.querySelectorAll('[data-trust-tab]'));
+    const selectTab=(tab,focus)=>{
+      tabs.forEach(item=>{
+        const selected=item===tab;
+        item.classList.toggle('is-active',selected);
+        item.setAttribute('aria-selected',String(selected));
+        item.tabIndex=selected?0:-1;
+        const panel=document.getElementById(item.getAttribute('aria-controls'));
+        if(panel)panel.hidden=!selected;
+      });
+      if(focus)tab.focus();
+    };
+    tabs.forEach((tab,index)=>{
+      tab.addEventListener('click',()=>selectTab(tab,false));
+      tab.addEventListener('keydown',event=>{
+        let next=index;
+        if(event.key==='ArrowRight')next=(index+1)%tabs.length;
+        else if(event.key==='ArrowLeft')next=(index+tabs.length-1)%tabs.length;
+        else if(event.key==='Home')next=0;
+        else if(event.key==='End')next=tabs.length-1;
+        else return;
+        event.preventDefault();
+        selectTab(tabs[next],true);
+      });
+    });
+    document.getElementById('add_trust_ip').addEventListener('click',()=>addTrustEntry('ips',{}));
+    document.getElementById('add_trust_user').addEventListener('click',()=>addTrustEntry('users',''));
+    document.getElementById('add_trust_device').addEventListener('click',()=>addTrustEntry('devices',''));
+    document.getElementById('save_trust').addEventListener('click',saveTrust);
+    document.querySelectorAll('[data-trust-list]').forEach(list=>list.addEventListener('click',event=>{
+      const remove=event.target.closest('[data-trust-remove]');
+      if(!remove)return;
+      remove.closest('.trust-entry').remove();
+      const kind=list.dataset.trustList;
+      if(!list.querySelector('.trust-entry'))renderTrustList(kind,[]);
+    }));
+  }
+  const saveNotifications=document.getElementById('save_notification');
+  if(saveNotifications)saveNotifications.addEventListener('click',saveNotification);
+  const testNotifications=document.getElementById('test_notification');
+  if(testNotifications)testNotifications.addEventListener('click',testNotification);
+  const changePasswordButton=document.getElementById('change_password');
+  if(changePasswordButton)changePasswordButton.addEventListener('click',changePassword);
 });

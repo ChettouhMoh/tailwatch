@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -278,7 +279,8 @@ func TestTrustConfigSeedAndPersist(t *testing.T) {
 	}
 
 	savedIPs := []netip.Addr{netip.MustParseAddr("100.64.0.2")}
-	if err := PutTrustConfig(ctx, db, []string{"saved-user"}, []string{"saved-device"}, savedIPs); err != nil {
+	labels := map[string]string{"100.64.0.2": "Office server"}
+	if err := PutTrustConfigWithLabels(ctx, db, []string{"saved-user"}, []string{"saved-device"}, savedIPs, labels); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err = LoadTrustConfig(ctx, db, fallback)
@@ -287,8 +289,49 @@ func TestTrustConfigSeedAndPersist(t *testing.T) {
 	}
 	if len(loaded.TrustedUsers) != 1 || loaded.TrustedUsers[0] != "saved-user" ||
 		len(loaded.TrustedDeviceIDs) != 1 || loaded.TrustedDeviceIDs[0] != "saved-device" ||
-		len(loaded.TrustedIPs) != 1 || loaded.TrustedIPs[0] != savedIPs[0] {
+		len(loaded.TrustedIPs) != 1 || loaded.TrustedIPs[0] != savedIPs[0] ||
+		loaded.TrustedIPLabels["100.64.0.2"] != "Office server" {
 		t.Fatalf("persisted trust=%+v", loaded)
+	}
+
+	if err := PutSetting(ctx, db, "trusted_config",
+		`{"trusted_users":["old-user"],"trusted_device_ids":["old-device"],"trusted_ips":["2001:0db8::1"]}`); err != nil {
+		t.Fatal(err)
+	}
+	oldFormat, ok, err := GetTrustConfig(ctx, db)
+	if err != nil || !ok {
+		t.Fatalf("old trust format: ok=%v err=%v", ok, err)
+	}
+	if oldFormat.TrustedIPs[0] != netip.MustParseAddr("2001:db8::1") || len(oldFormat.TrustedIPLabels) != 0 {
+		t.Fatalf("old trust format did not load compatibly: %+v", oldFormat)
+	}
+}
+
+func TestPutTrustConfigWithLabelsNormalizesAndValidates(t *testing.T) {
+	ctx, db := newTestDB(t)
+	ip := netip.MustParseAddr("::ffff:192.0.2.10")
+	if err := PutTrustConfigWithLabels(ctx, db, nil, nil, []netip.Addr{ip},
+		map[string]string{"::ffff:192.0.2.10": "Laptop"}); err != nil {
+		t.Fatal(err)
+	}
+	trust, ok, err := GetTrustConfig(ctx, db)
+	if err != nil || !ok {
+		t.Fatalf("load normalized trust: ok=%v err=%v", ok, err)
+	}
+	if trust.TrustedIPs[0] != netip.MustParseAddr("192.0.2.10") ||
+		trust.TrustedIPLabels["192.0.2.10"] != "Laptop" {
+		t.Fatalf("normalized trust=%+v", trust)
+	}
+	for _, labels := range []map[string]string{
+		{"not-an-ip": "Laptop"},
+		{"192.0.2.11": "Laptop"},
+		{"192.0.2.10": " "},
+		{"192.0.2.10": strings.Repeat("x", 81)},
+	} {
+		if err := PutTrustConfigWithLabels(ctx, db, nil, nil,
+			[]netip.Addr{netip.MustParseAddr("192.0.2.10")}, labels); err == nil {
+			t.Fatalf("invalid labels unexpectedly persisted: %v", labels)
+		}
 	}
 }
 

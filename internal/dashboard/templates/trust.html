@@ -21,24 +21,44 @@
 
       <section class="panel form-panel">
         <div class="panel__header">
-          <div><p class="eyebrow">Allowlist entries</p><h2>Trusted identities</h2></div>
+          <div><p class="eyebrow">Allowlist entries</p><h2>Trusted connections</h2></div>
         </div>
-        <div class="form-grid">
-          <label class="field">Trusted Tailscale users
-            <textarea id="trust_users" rows="7" placeholder="alice@example.com&#10;bob@example.com"></textarea>
-            <span class="field__hint">One Tailscale login per line</span>
-          </label>
-          <label class="field">Trusted device IDs
-            <textarea id="trust_devices" rows="7" placeholder="n1234567890"></textarea>
-            <span class="field__hint">One Tailscale device ID per line</span>
-          </label>
-          <label class="field">Trusted IP addresses
-            <textarea id="trust_ips" rows="7" placeholder="100.64.0.1"></textarea>
-            <span class="field__hint">One IPv4 or IPv6 address per line</span>
-          </label>
+        <div class="trust-tabs" role="tablist" aria-label="Trust rule type">
+          <button type="button" class="trust-tab is-active" id="trust_tab_ips" role="tab"
+            aria-selected="true" aria-controls="trust_panel_ips" tabindex="0" data-trust-tab="ips">IP-based trust</button>
+          <button type="button" class="trust-tab" id="trust_tab_tailscale" role="tab"
+            aria-selected="false" aria-controls="trust_panel_tailscale" tabindex="-1" data-trust-tab="tailscale">Tailscale identity trust</button>
         </div>
+        <section class="trust-panel" id="trust_panel_ips" role="tabpanel" aria-labelledby="trust_tab_ips">
+          <div class="trust-panel__intro">
+            <h3>Trusted IP addresses</h3>
+            <p>Allowlist direct OpenSSH addresses or Tailscale IP addresses. A friendly name is only a dashboard label; classification always matches the IP address.</p>
+          </div>
+          <div class="trust-list" id="trust_ip_entries" data-trust-list="ips" aria-live="polite"></div>
+          <div class="trust-list__actions">
+            <button type="button" class="button button--secondary" id="add_trust_ip">Add IP address</button>
+          </div>
+        </section>
+        <section class="trust-panel" id="trust_panel_tailscale" role="tabpanel" aria-labelledby="trust_tab_tailscale" hidden>
+          <div class="trust-panel__intro">
+            <h3>Tailscale identities</h3>
+            <p>User and device matching requires successful Tailscale identity resolution. These rules can coexist with IP-based trust.</p>
+          </div>
+          <div class="form-grid form-grid--trust">
+            <section class="trust-list-section" aria-labelledby="trust_users_heading">
+              <div><h3 id="trust_users_heading">Trusted Tailscale users</h3><p>Match login or email identity.</p></div>
+              <div class="trust-list" id="trust_user_entries" data-trust-list="users" aria-live="polite"></div>
+              <button type="button" class="button button--secondary" id="add_trust_user">Add user</button>
+            </section>
+            <section class="trust-list-section" aria-labelledby="trust_devices_heading">
+              <div><h3 id="trust_devices_heading">Trusted device IDs</h3><p>Match a resolved Tailscale device ID.</p></div>
+              <div class="trust-list" id="trust_device_entries" data-trust-list="devices" aria-live="polite"></div>
+              <button type="button" class="button button--secondary" id="add_trust_device">Add device ID</button>
+            </section>
+          </div>
+        </section>
         <div class="panel__footer">
-          <button type="button" class="button button--primary" onclick="saveTrust()">Save trust configuration</button>
+          <button type="button" class="button button--primary" id="save_trust">Save trust configuration</button>
         </div>
       </section>
       <aside class="notice notice--info">

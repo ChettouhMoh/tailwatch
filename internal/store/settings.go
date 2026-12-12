@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"unicode/utf8"
 )
 
 // GetSetting returns a stored setting value and whether it was present.
@@ -116,9 +117,10 @@ func PutTrustedIPs(ctx context.Context, db *sql.DB, ips []netip.Addr) error {
 }
 
 type TrustConfig struct {
-	TrustedUsers     []string     `json:"trusted_users"`
-	TrustedDeviceIDs []string     `json:"trusted_device_ids"`
-	TrustedIPs       []netip.Addr `json:"trusted_ips"`
+	TrustedUsers     []string          `json:"trusted_users"`
+	TrustedDeviceIDs []string          `json:"trusted_device_ids"`
+	TrustedIPs       []netip.Addr      `json:"trusted_ips"`
+	TrustedIPLabels  map[string]string `json:"trusted_ip_labels,omitempty"`
 }
 
 func validateStoredTrust(users, ids []string, ips []netip.Addr) error {
@@ -140,6 +142,36 @@ func validateStoredTrust(users, ids []string, ips []netip.Addr) error {
 	return nil
 }
 
+func normalizeTrustLabels(labels map[string]string, ips []netip.Addr) (map[string]string, error) {
+	if len(labels) == 0 {
+		return nil, nil
+	}
+	trusted := make(map[netip.Addr]struct{}, len(ips))
+	for _, ip := range ips {
+		trusted[ip.Unmap()] = struct{}{}
+	}
+	normalized := make(map[string]string, len(labels))
+	for rawIP, label := range labels {
+		ip, err := netip.ParseAddr(rawIP)
+		if err != nil || ip.Zone() != "" {
+			return nil, fmt.Errorf("invalid trusted IP label key %q", rawIP)
+		}
+		ip = ip.Unmap()
+		if _, ok := trusted[ip]; !ok {
+			return nil, fmt.Errorf("trusted IP label %q has no matching trusted IP", rawIP)
+		}
+		if strings.TrimSpace(label) != label || label == "" || utf8.RuneCountInString(label) > 80 {
+			return nil, fmt.Errorf("trusted IP label for %q must be 1-80 characters without surrounding whitespace", rawIP)
+		}
+		key := ip.String()
+		if _, exists := normalized[key]; exists {
+			return nil, fmt.Errorf("duplicate trusted IP label key %q", key)
+		}
+		normalized[key] = label
+	}
+	return normalized, nil
+}
+
 // GetTrustConfig reads the authoritative persisted trust snapshot.
 func GetTrustConfig(ctx context.Context, db *sql.DB) (TrustConfig, bool, error) {
 	raw, ok, err := GetSetting(ctx, db, "trusted_config")
@@ -159,11 +191,22 @@ func GetTrustConfig(ctx context.Context, db *sql.DB) (TrustConfig, bool, error) 
 	if err := validateStoredTrust(trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs); err != nil {
 		return TrustConfig{}, false, err
 	}
+	trust.TrustedIPLabels, err = normalizeTrustLabels(trust.TrustedIPLabels, trust.TrustedIPs)
+	if err != nil {
+		return TrustConfig{}, false, fmt.Errorf("invalid persisted trusted IP labels: %w", err)
+	}
 	return trust, true, nil
 }
 
 // PutTrustConfig atomically persists the complete trust snapshot and compatibility keys.
 func PutTrustConfig(ctx context.Context, db *sql.DB, users, ids []string, ips []netip.Addr) error {
+	return PutTrustConfigWithLabels(ctx, db, users, ids, ips, nil)
+}
+
+// PutTrustConfigWithLabels atomically persists the trust snapshot, IP labels,
+// and compatibility keys. Labels are metadata and are never used for matching.
+func PutTrustConfigWithLabels(ctx context.Context, db *sql.DB, users, ids []string,
+	ips []netip.Addr, labels map[string]string) error {
 	users = append([]string(nil), users...)
 	ids = append([]string(nil), ids...)
 	ips = append([]netip.Addr(nil), ips...)
@@ -174,7 +217,14 @@ func PutTrustConfig(ctx context.Context, db *sql.DB, users, ids []string, ips []
 		return err
 	}
 
-	trust := TrustConfig{TrustedUsers: users, TrustedDeviceIDs: ids, TrustedIPs: ips}
+	normalizedLabels, err := normalizeTrustLabels(labels, ips)
+	if err != nil {
+		return err
+	}
+	trust := TrustConfig{
+		TrustedUsers: users, TrustedDeviceIDs: ids, TrustedIPs: ips,
+		TrustedIPLabels: normalizedLabels,
+	}
 	combined, err := json.Marshal(trust)
 	if err != nil {
 		return err
@@ -222,6 +272,10 @@ func LoadTrustConfig(ctx context.Context, db *sql.DB, fallback TrustConfig) (Tru
 		TrustedUsers:     append([]string(nil), fallback.TrustedUsers...),
 		TrustedDeviceIDs: append([]string(nil), fallback.TrustedDeviceIDs...),
 		TrustedIPs:       append([]netip.Addr(nil), fallback.TrustedIPs...),
+		TrustedIPLabels:  make(map[string]string, len(fallback.TrustedIPLabels)),
+	}
+	for ip, label := range fallback.TrustedIPLabels {
+		trust.TrustedIPLabels[ip] = label
 	}
 
 	if raw, present, err := GetSetting(ctx, db, "trusted_users"); err != nil {
@@ -257,7 +311,12 @@ func LoadTrustConfig(ctx context.Context, db *sql.DB, fallback TrustConfig) (Tru
 	if err := validateStoredTrust(trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs); err != nil {
 		return TrustConfig{}, err
 	}
-	if err := PutTrustConfig(ctx, db, trust.TrustedUsers, trust.TrustedDeviceIDs, trust.TrustedIPs); err != nil {
+	trust.TrustedIPLabels, err = normalizeTrustLabels(trust.TrustedIPLabels, trust.TrustedIPs)
+	if err != nil {
+		return TrustConfig{}, fmt.Errorf("invalid persisted trusted IP labels: %w", err)
+	}
+	if err := PutTrustConfigWithLabels(ctx, db, trust.TrustedUsers, trust.TrustedDeviceIDs,
+		trust.TrustedIPs, trust.TrustedIPLabels); err != nil {
 		return TrustConfig{}, err
 	}
 	return trust, nil

@@ -3,18 +3,22 @@ package dashboard
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/crypto"
+	"tailwatch/internal/events"
+	"tailwatch/internal/monitor"
 	"tailwatch/internal/notifier"
 	"tailwatch/internal/store"
 )
@@ -210,7 +214,7 @@ func TestDashboardTrustPersistsAndUpdatesSnapshot(t *testing.T) {
 	}
 
 	req, _ := http.NewRequest("POST", srv.URL+"/api/trust",
-		strings.NewReader(`{"trusted_users":["alice"],"trusted_device_ids":["n-device"],"trusted_ips":["100.64.0.10"]}`))
+		strings.NewReader(`{"trusted_users":["alice"],"trusted_device_ids":["n-device"],"trusted_ips":["100.64.0.10","2001:0db8::1"],"trusted_ip_labels":{"2001:db8::1":"Office server"}}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CSRF-Token", csrfFromJar(jar))
 	resp, err := client.Do(req)
@@ -228,16 +232,42 @@ func TestDashboardTrustPersistsAndUpdatesSnapshot(t *testing.T) {
 	}
 	if len(trust.TrustedUsers) != 1 || trust.TrustedUsers[0] != "alice" ||
 		len(trust.TrustedDeviceIDs) != 1 || trust.TrustedDeviceIDs[0] != "n-device" ||
-		len(trust.TrustedIPs) != 1 || trust.TrustedIPs[0] != netip.MustParseAddr("100.64.0.10") {
+		len(trust.TrustedIPs) != 2 || trust.TrustedIPs[0] != netip.MustParseAddr("100.64.0.10") ||
+		trust.TrustedIPs[1] != netip.MustParseAddr("2001:db8::1") ||
+		trust.TrustedIPLabels["2001:db8::1"] != "Office server" {
 		t.Fatalf("saved trust=%+v", trust)
 	}
 	snapshot := s.cfg.TrustSnapshot()
 	if len(snapshot.TrustedUsers) != 1 || snapshot.TrustedUsers[0] != "alice" {
 		t.Fatalf("active trust=%+v", snapshot)
 	}
+	decision := monitor.Classify(s.cfg, events.Session{
+		SSHServer: events.OpenSSH, SourceIP: netip.MustParseAddr("2001:db8::1"),
+	}, nil)
+	if decision.TrustClassification != events.Trusted {
+		t.Fatalf("friendly IP label changed classification: %+v", decision)
+	}
 
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/trust", nil)
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response trustConfig
+	if err := json.NewDecoder(getResp.Body).Decode(&response); err != nil {
+		getResp.Body.Close()
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if response.TrustedIPLabels["2001:db8::1"] != "Office server" ||
+		len(response.TrustedIPs) != 2 {
+		t.Fatalf("GET trust response=%+v", response)
+	}
+
+	// Older clients can still submit string arrays without labels. Clearing
+	// users must not clear the other categories or their existing IP label.
 	req, _ = http.NewRequest("POST", srv.URL+"/api/trust",
-		strings.NewReader(`{"trusted_users":["alice"],"trusted_device_ids":["n-device"],"trusted_ips":["bad-ip"]}`))
+		strings.NewReader(`{"trusted_users":[],"trusted_device_ids":["n-device"],"trusted_ips":["100.64.0.10","2001:db8::1"]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CSRF-Token", csrfFromJar(jar))
 	resp, err = client.Do(req)
@@ -245,12 +275,34 @@ func TestDashboardTrustPersistsAndUpdatesSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid IP status=%d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy string-array request status=%d", resp.StatusCode)
 	}
-	snapshot = s.cfg.TrustSnapshot()
-	if len(snapshot.TrustedIPs) != 1 || snapshot.TrustedIPs[0].String() != "100.64.0.10" {
-		t.Fatalf("invalid POST changed trust=%+v", snapshot)
+	trust, err = store.LoadTrustConfig(context.Background(), db, store.TrustConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trust.TrustedUsers) != 0 || len(trust.TrustedDeviceIDs) != 1 ||
+		len(trust.TrustedIPs) != 2 || trust.TrustedIPLabels["2001:db8::1"] != "Office server" {
+		t.Fatalf("clearing users altered other categories: %+v", trust)
+	}
+
+	for _, invalid := range []string{
+		`{"trusted_users":[],"trusted_device_ids":[],"trusted_ips":["bad-ip"]}`,
+		`{"trusted_users":[],"trusted_device_ids":[],"trusted_ips":["192.0.2.1","::ffff:192.0.2.1"]}`,
+		`{"trusted_users":[],"trusted_device_ids":[],"trusted_ips":["192.0.2.1"],"trusted_ip_labels":{"192.0.2.2":"Laptop"}}`,
+	} {
+		req, _ = http.NewRequest("POST", srv.URL+"/api/trust", strings.NewReader(invalid))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrfFromJar(jar))
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid trust request status=%d body=%s", resp.StatusCode, invalid)
+		}
 	}
 }
 
@@ -350,5 +402,88 @@ func TestDashboardServesBrandAssetsAndCoreRoutes(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("login status=%d", resp.StatusCode)
+	}
+}
+
+func TestDashboardTemplatesAndRoutesUseExternalScripts(t *testing.T) {
+	handlerAttribute := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+	scriptTag := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
+	scriptSource := regexp.MustCompile(`(?i)(?:^|\s)src\s*=`)
+	templates, err := assets.ReadDir("templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range templates {
+		content, err := assets.ReadFile("templates/" + file.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if match := handlerAttribute.Find(content); match != nil {
+			t.Errorf("%s contains inline event handler %q", file.Name(), match)
+		}
+		for _, match := range scriptTag.FindAllSubmatch(content, -1) {
+			if !scriptSource.Match(match[1]) {
+				t.Errorf("%s contains an inline script block", file.Name())
+			}
+			if len(strings.TrimSpace(string(match[2]))) != 0 {
+				t.Errorf("%s contains script content in its HTML template", file.Name())
+			}
+		}
+	}
+	appJS, err := assets.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match := handlerAttribute.Find(appJS); match != nil {
+		t.Fatalf("generated dashboard HTML includes inline handler %q", match)
+	}
+	for _, route := range []string{
+		"p==='/overview'", "p==='/events'", "p==='/trust'",
+		"p==='/notifications'", "p==='/monitoring'",
+	} {
+		if !strings.Contains(string(appJS), route) {
+			t.Errorf("app.js does not initialize route %s", route)
+		}
+	}
+	for _, binding := range []string{
+		"addEventListener('click',loadEvents)",
+		"addEventListener('click',saveTrust)",
+		"addEventListener('click',saveNotification)",
+		"addEventListener('click',testNotification)",
+		"addEventListener('click',changePassword)",
+		"api('/api/trust',{method:'POST'",
+	} {
+		if !strings.Contains(string(appJS), binding) {
+			t.Errorf("app.js is missing expected interaction %s", binding)
+		}
+	}
+
+	s, _ := newServer(t)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	jar := &cookieJar{base: srv.URL}
+	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	loginResponse, err := client.PostForm(srv.URL+"/login", url.Values{
+		"username": {"admin"}, "password": {"correct horse battery"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginResponse.Body.Close()
+	for _, path := range []string{"/overview", "/events", "/trust", "/notifications", "/account", "/monitoring"} {
+		resp, err := client.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s status=%d", path, resp.StatusCode)
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+			t.Errorf("%s has unexpected CSP %q", path, csp)
+		}
 	}
 }
