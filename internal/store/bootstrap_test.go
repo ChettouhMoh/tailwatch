@@ -336,3 +336,48 @@ func TestProvisionFreshAndRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckProvisioned(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tailwatch.db")
+
+	ready, err := CheckProvisioned(ctx, dbPath, dir)
+	if err != nil || ready {
+		t.Fatalf("missing database: ready=%v err=%v", ready, err)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only check created missing database: %v", err)
+	}
+
+	unmigratedPath := filepath.Join(dir, "unmigrated.db")
+	if err := os.WriteFile(unmigratedPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := CheckProvisioned(ctx, unmigratedPath, dir); err == nil || ready {
+		t.Fatalf("unmigrated database: ready=%v err=%v, want read-only schema error", ready, err)
+	}
+	if info, err := os.Stat(unmigratedPath); err != nil {
+		t.Fatal(err)
+	} else if info.Size() != 0 {
+		t.Fatalf("read-only check modified unmigrated database size to %d", info.Size())
+	}
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := validBootstrap("admin")
+	if err := Provision(ctx, db, dir, boot); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ready, err = CheckProvisioned(ctx, dbPath, dir)
+	if err != nil || !ready {
+		t.Fatalf("provisioned database: ready=%v err=%v", ready, err)
+	}
+}

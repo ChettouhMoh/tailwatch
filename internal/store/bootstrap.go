@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -163,8 +162,7 @@ func CheckProvisioned(ctx context.Context, dbPath, stateDir string) (bool, error
 		return false, fmt.Errorf("stat provisioning database: %w", err)
 	}
 
-	dbURL := url.URL{Scheme: "file", Path: dbPath}
-	db, err := sql.Open("sqlite", dbURL.String()+"?mode=ro&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return false, fmt.Errorf("open provisioning database: %w", err)
 	}

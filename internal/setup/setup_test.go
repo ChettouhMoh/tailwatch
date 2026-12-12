@@ -156,9 +156,9 @@ func TestSetupBootstrapCleanup(t *testing.T) {
 		defer func() { isRoot = old }()
 		opts, out, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
 		opts.Restart = func(context.Context) error { return nil }
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-		defer cancel()
-		if err := Run(ctx, opts); err == nil || !strings.Contains(err.Error(), "provisioning was not verified") {
+		opts.ProvisioningWaitTimeout = 20 * time.Millisecond
+		opts.ProvisioningPollInterval = time.Millisecond
+		if err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "provisioning was not verified") {
 			t.Fatalf("setup error=%v, want provisioning verification failure", err)
 		}
 		if _, err := os.Stat(opts.BootstrapPath); err != nil {
@@ -272,7 +272,8 @@ func TestSetupBootstrapCleanup(t *testing.T) {
 		isRoot = func() bool { return true }
 		defer func() { isRoot = old }()
 		opts, _, _ := testOpts(t, "admin\n"+password+"\n"+password+"\n1\n1\n")
-		ctx, cancel := context.WithCancel(context.Background())
+		opts.ProvisioningWaitTimeout = 20 * time.Millisecond
+		opts.ProvisioningPollInterval = time.Millisecond
 		opts.Restart = func(ctx context.Context) error {
 			boot, ok, err := store.ReadBootstrap(opts.BootstrapPath)
 			if err != nil || !ok {
@@ -286,11 +287,9 @@ func TestSetupBootstrapCleanup(t *testing.T) {
 			if err := store.PutAdmin(ctx, db, boot.Username, boot.PasswordHash); err != nil {
 				return err
 			}
-			cancel()
 			return nil
 		}
-		err := Run(ctx, opts)
-		cancel()
+		err := Run(context.Background(), opts)
 		if err == nil {
 			t.Fatal("partial provisioning unexpectedly succeeded")
 		}

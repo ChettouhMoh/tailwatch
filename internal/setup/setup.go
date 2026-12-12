@@ -43,6 +43,10 @@ type Options struct {
 	BootstrapPath string
 	StateDir      string
 	Streams       Streams
+	// ProvisioningWaitTimeout and ProvisioningPollInterval override the
+	// post-restart verification timing. Zero values use production defaults.
+	ProvisioningWaitTimeout  time.Duration
+	ProvisioningPollInterval time.Duration
 	// Detect probes the host; defaults to source.Detect when nil.
 	Detect func(ctx context.Context) (source.Health, source.TailscaleSubSource, source.AuditSource)
 	// Restart restarts the service; nil skips (foreground/non-systemd).
@@ -129,7 +133,8 @@ func Run(ctx context.Context, opts Options) error {
 		if err := opts.Restart(ctx); err != nil {
 			return fmt.Errorf("could not restart service: %w", err)
 		}
-		if err := waitForProvisioning(ctx, opts.StateDir); err != nil {
+		if err := waitForProvisioning(ctx, opts.StateDir,
+			opts.ProvisioningWaitTimeout, opts.ProvisioningPollInterval); err != nil {
 			return err
 		}
 		if opts.BootstrapPath != "" {
@@ -180,14 +185,20 @@ func promptAdministrator(r *bufio.Reader, streams Streams) (*store.Bootstrap, er
 	}, nil
 }
 
-func waitForProvisioning(ctx context.Context, stateDir string) error {
+func waitForProvisioning(ctx context.Context, stateDir string, timeoutDuration, pollInterval time.Duration) error {
 	if stateDir == "" {
 		return errors.New("cannot verify service provisioning: state directory is required")
 	}
+	if timeoutDuration <= 0 {
+		timeoutDuration = provisioningWaitTimeout
+	}
+	if pollInterval <= 0 {
+		pollInterval = provisioningPollInterval
+	}
 	dbPath := filepath.Join(stateDir, "tailwatch.db")
-	timeout := time.NewTimer(provisioningWaitTimeout)
+	timeout := time.NewTimer(timeoutDuration)
 	defer timeout.Stop()
-	ticker := time.NewTicker(provisioningPollInterval)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	var lastErr error
@@ -204,10 +215,10 @@ func waitForProvisioning(ctx context.Context, stateDir string) error {
 		case <-timeout.C:
 			if lastErr != nil {
 				return fmt.Errorf("service provisioning was not verified within %s: %w",
-					provisioningWaitTimeout, lastErr)
+					timeoutDuration, lastErr)
 			}
 			return fmt.Errorf("service provisioning was not verified within %s: administrator or master key is not persisted",
-				provisioningWaitTimeout)
+				timeoutDuration)
 		case <-ticker.C:
 		}
 	}
