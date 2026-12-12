@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,8 @@ type NotificationConfig struct {
 	Provider   string `json:"provider"`
 	WebhookURL string `json:"webhook_url"`
 	Telegram   struct {
-		ChatID string `json:"chat_id"`
+		ChatID          string `json:"chat_id"`
+		MessageThreadID string `json:"message_thread_id"`
 	} `json:"telegram"`
 	WhatsApp   WhatsAppConfig `json:"whatsapp"`
 	credential *string
@@ -51,6 +53,7 @@ type WhatsAppConfig struct {
 	Template      string `json:"template"`
 	Language      string `json:"language"`
 	APIVersion    string `json:"api_version"`
+	MessageFormat string `json:"message_format,omitempty"`
 }
 
 var (
@@ -236,6 +239,12 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.Notification.Telegram.ChatID) == "" {
 			return errors.New("telegram requires notification.telegram.chat_id")
 		}
+		if c.Notification.Telegram.MessageThreadID != "" {
+			threadID, err := strconv.ParseInt(c.Notification.Telegram.MessageThreadID, 10, 64)
+			if err != nil || threadID <= 0 {
+				return errors.New("telegram message_thread_id must be a positive integer")
+			}
+		}
 	case "whatsapp":
 		w := c.Notification.WhatsApp
 		if !digits.MatchString(w.PhoneNumberID) || !digits.MatchString(w.Recipient) {
@@ -243,6 +252,9 @@ func (c *Config) Validate() error {
 		}
 		if !graphVersion.MatchString(w.APIVersion) || strings.TrimSpace(w.Template) == "" || strings.TrimSpace(w.Language) == "" {
 			return errors.New("whatsapp requires api_version (vN.N), template and language")
+		}
+		if w.MessageFormat != "" && w.MessageFormat != "single_message" && w.MessageFormat != "structured" {
+			return errors.New("whatsapp message_format must be single_message or structured")
 		}
 	default:
 		return fmt.Errorf("unknown notification provider %q", c.Notification.Provider)
