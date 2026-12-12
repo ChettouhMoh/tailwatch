@@ -173,15 +173,15 @@ func TestSQLiteJournalCheckpointMigration(t *testing.T) {
 	if sqlState.Cursor != "pending-cursor" || sqlState.Pending != nil {
 		t.Fatalf("SQLite checkpoint=%+v", sqlState)
 	}
-	var eventCount, outboxCount int
+	var eventCount, deliveryCount int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&eventCount); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&outboxCount); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM notification_deliveries`).Scan(&deliveryCount); err != nil {
 		t.Fatal(err)
 	}
-	if eventCount != 1 || outboxCount != 1 {
-		t.Fatalf("pending migration counts: events=%d outbox=%d", eventCount, outboxCount)
+	if eventCount != 1 || deliveryCount != 0 {
+		t.Fatalf("pending migration counts: events=%d deliveries=%d", eventCount, deliveryCount)
 	}
 
 	// A second startup uses SQLite and ignores stale legacy pending state.

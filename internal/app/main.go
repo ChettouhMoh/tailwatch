@@ -16,7 +16,6 @@ import (
 	"tailwatch/internal/config"
 	"tailwatch/internal/events"
 	"tailwatch/internal/monitor"
-	"tailwatch/internal/notifier"
 	"tailwatch/internal/source"
 	"tailwatch/internal/store"
 	"tailwatch/internal/tailscale"
@@ -28,7 +27,7 @@ type App struct {
 	resolve   func(context.Context, netip.Addr) (*tailscale.Device, error)
 	notify    func(context.Context, events.Event) error
 	persist   func(context.Context, events.Event) error
-	deliveryW *store.DeliveryWorker
+	deliveryW *store.DestinationDeliveryWorker
 	db        *sql.DB
 }
 
@@ -40,9 +39,11 @@ func (a *App) SetPersist(fn func(context.Context, events.Event) error) { a.persi
 func (a *App) SetDB(db *sql.DB) { a.db = db }
 
 // StartDeliveryWorker starts the background delivery worker.
-func (a *App) StartDeliveryWorker(ctx context.Context, sender notifier.Sender, logger *slog.Logger) {
+func (a *App) StartDeliveryWorker(ctx context.Context, sender interface {
+	SendDestination(context.Context, string, events.Event) error
+}, logger *slog.Logger) {
 	if a.db != nil {
-		a.deliveryW = store.NewDeliveryWorker(a.db, sender.Send, logger)
+		a.deliveryW = store.NewDestinationDeliveryWorker(a.db, sender.SendDestination, logger)
 		a.deliveryW.Start(ctx)
 	}
 }
