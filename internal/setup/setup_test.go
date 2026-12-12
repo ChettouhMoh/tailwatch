@@ -403,7 +403,7 @@ func assertBootstrapCleared(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("stat cleared bootstrap placeholder: %v", err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("cleared bootstrap permissions=%v, want 0600", info.Mode().Perm())
 	}
 }
