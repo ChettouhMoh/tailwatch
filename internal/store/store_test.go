@@ -39,8 +39,18 @@ func TestMigrationsAndVersion(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 4 {
-		t.Fatalf("expected schema version 4, got %d", v)
+	if v != 5 {
+		t.Fatalf("expected schema version 5, got %d", v)
+	}
+	for _, table := range []string{"notification_destinations", "notification_deliveries"} {
+		var count int
+		if err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Errorf("expected table %q to exist", table)
+		}
 	}
 }
 
@@ -212,6 +222,46 @@ func TestNotificationDeliveryLifecycle(t *testing.T) {
 	pending, _ := PendingCount(ctx, db)
 	if pending != 0 {
 		t.Fatalf("expected 0 pending, got %d", pending)
+	}
+}
+
+func TestLegacyNotificationMigrationFailureKeepsOutboxPending(t *testing.T) {
+	ctx, db := newTestDB(t)
+	if _, err := Append(ctx, db, AppendTx{Event: sampleEvent("legacy-pending", time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO outbox (event_id, created_at, attempts, last_error)
+		VALUES ('legacy-pending', ?, 1, 'temporary')`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE TRIGGER reject_legacy_delivery BEFORE INSERT ON notification_deliveries
+		BEGIN SELECT RAISE(ABORT, 'injected delivery migration failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	destination := &NotificationDestination{
+		ID: "telegram", Provider: "telegram", Enabled: true, Config: `{}`,
+	}
+	if err := MigrateLegacyNotifications(ctx, db, destination, ""); err == nil {
+		t.Fatal("migration unexpectedly succeeded")
+	}
+	var delivered, destinations, deliveryRows, marker int
+	if err := db.QueryRowContext(ctx, `SELECT delivered FROM outbox WHERE event_id = 'legacy-pending'`).Scan(&delivered); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_destinations`).Scan(&destinations); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_deliveries WHERE event_id = 'legacy-pending'`).Scan(&deliveryRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key = ?`, notificationMigrationKey).Scan(&marker); err != nil {
+		t.Fatal(err)
+	}
+	if delivered != 0 || destinations != 0 || deliveryRows != 0 || marker != 0 {
+		t.Fatalf("failed migration partially committed: delivered=%d destinations=%d deliveries=%d marker=%d",
+			delivered, destinations, deliveryRows, marker)
 	}
 }
 

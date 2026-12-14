@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/crypto"
@@ -50,7 +51,7 @@ func maybeMigrateNotification(ctx context.Context, db *sql.DB, master []byte, cf
 			"message_format": w.MessageFormat,
 		}
 	default:
-		return
+		return fmt.Errorf("unknown notification provider %q", provider)
 	}
 	if secret != "" {
 		sealed, err := crypto.Encrypt(master, secret)

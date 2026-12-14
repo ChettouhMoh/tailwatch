@@ -2,8 +2,11 @@ package notifier
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +22,7 @@ type fakeSender struct {
 
 func (f fakeSender) Send(context.Context, events.Event) error { return f.err }
 
-func managerTestDB(t *testing.T) (*store.DB, []byte) {
+func managerTestDB(t *testing.T) (*sql.DB, []byte) {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "tailwatch.db"))
 	if err != nil {
@@ -30,20 +33,19 @@ func managerTestDB(t *testing.T) (*store.DB, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return (*store.DB)(db), master
+	return db, master
 }
 
 func TestSenderManagerBeforeInitialization(t *testing.T) {
 	db, master := managerTestDB(t)
-	m := NewSenderManager(db.SQL(), master, &config.Config{})
+	m := NewSenderManager(db, master, &config.Config{})
 	if err := m.SendDestination(context.Background(), "telegram", events.Event{}); err == nil {
 		t.Fatal("send to unconfigured destination unexpectedly succeeded")
 	}
 }
 
 func TestSenderManagerMigrationPreservesCiphertextAndPendingOutbox(t *testing.T) {
-	rawDB, master := managerTestDB(t)
-	db := rawDB.SQL()
+	db, master := managerTestDB(t)
 	ctx := context.Background()
 	ciphertext, err := crypto.Encrypt(master, "123456:LEGACY-TOKEN")
 	if err != nil {
@@ -67,8 +69,11 @@ func TestSenderManagerMigrationPreservesCiphertextAndPendingOutbox(t *testing.T)
 	if err := manager.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.SendDestination(ctx, "telegram", events.Event{}); err == nil {
-		t.Fatal("a migration-created sender should be available; expected a Telegram response error")
+	manager.mu.RLock()
+	_, routed := manager.senders["telegram"]
+	manager.mu.RUnlock()
+	if !routed {
+		t.Fatal("migration did not activate the Telegram destination")
 	}
 	destinations, err := store.ListNotificationDestinations(ctx, db, false)
 	if err != nil || len(destinations) != 1 {
@@ -108,8 +113,7 @@ func TestSenderManagerMigrationPreservesCiphertextAndPendingOutbox(t *testing.T)
 }
 
 func TestSenderManagerMigrationEncryptsLegacyWebhookURL(t *testing.T) {
-	rawDB, master := managerTestDB(t)
-	db := rawDB.SQL()
+	db, master := managerTestDB(t)
 	ctx := context.Background()
 	if err := store.PutSetting(ctx, db, "notification_config",
 		`{"provider":"webhook","webhook_url":"https://hooks.example.test/secret/token"}`); err != nil {
@@ -138,8 +142,7 @@ func TestSenderManagerMigrationEncryptsLegacyWebhookURL(t *testing.T) {
 }
 
 func TestSenderManagerReloadFailurePreservesActiveSenders(t *testing.T) {
-	rawDB, master := managerTestDB(t)
-	db := rawDB.SQL()
+	db, master := managerTestDB(t)
 	ctx := context.Background()
 	manager := NewSenderManager(db, master, &config.Config{})
 	manager.mu.Lock()
@@ -160,9 +163,55 @@ func TestSenderManagerReloadFailurePreservesActiveSenders(t *testing.T) {
 	}
 }
 
+func TestSenderManagerSaveFailurePreservesDatabaseAndActiveSenders(t *testing.T) {
+	db, master := managerTestDB(t)
+	ctx := context.Background()
+	manager := NewSenderManager(db, master, &config.Config{})
+	token, err := crypto.Encrypt(master, "123456:VALID-TOKEN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SaveDestination(ctx, store.NotificationDestination{
+		ID: "telegram", Provider: "telegram", Enabled: true,
+		Config: `{"credential":"` + token + `","telegram":{"chat_id":"42"}}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.RLock()
+	activeBefore := manager.senders["telegram"]
+	manager.mu.RUnlock()
+	if activeBefore == nil {
+		t.Fatal("expected a configured active Telegram sender")
+	}
+	if err := store.SaveNotificationDestination(ctx, db, store.NotificationDestination{
+		ID: "whatsapp", Provider: "whatsapp", Enabled: true, Config: "{",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	webhookURL, err := crypto.Encrypt(master, "https://hooks.example.test/secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = manager.SaveDestination(ctx, store.NotificationDestination{
+		ID: "webhook", Provider: "webhook", Enabled: true,
+		Config: `{"webhook_url":"` + webhookURL + `","webhook_host":"hooks.example.test"}`,
+	})
+	if err == nil {
+		t.Fatal("save succeeded despite an invalid existing active destination")
+	}
+	if _, ok, err := store.GetNotificationDestination(ctx, db, "webhook"); err != nil || ok {
+		t.Fatalf("failed save changed persisted destinations: ok=%v err=%v", ok, err)
+	}
+	manager.mu.RLock()
+	activeAfter := manager.senders["telegram"]
+	manager.mu.RUnlock()
+	if activeAfter != activeBefore {
+		t.Fatal("failed save changed the active sender set")
+	}
+}
+
 func TestDisabledAndRemovedDestinationsAreNotRouted(t *testing.T) {
-	rawDB, master := managerTestDB(t)
-	db := rawDB.SQL()
+	db, master := managerTestDB(t)
 	ctx := context.Background()
 	token, err := crypto.Encrypt(master, "123456:TEST-TOKEN")
 	if err != nil {
@@ -176,8 +225,11 @@ func TestDisabledAndRemovedDestinationsAreNotRouted(t *testing.T) {
 	if err := manager.SaveDestination(ctx, destination); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.SendDestination(ctx, "telegram", events.Event{}); err == nil {
-		t.Fatal("Telegram network call unexpectedly succeeded")
+	manager.mu.RLock()
+	_, routed := manager.senders["telegram"]
+	manager.mu.RUnlock()
+	if !routed {
+		t.Fatal("enabled Telegram destination was not routed")
 	}
 	destination.Enabled = false
 	if err := manager.SaveDestination(ctx, destination); err != nil {
@@ -195,8 +247,7 @@ func TestDisabledAndRemovedDestinationsAreNotRouted(t *testing.T) {
 }
 
 func TestSenderManagerSendRequiresSelectedDestination(t *testing.T) {
-	rawDB, master := managerTestDB(t)
-	db := rawDB.SQL()
+	db, master := managerTestDB(t)
 	ctx := context.Background()
 	manager := NewSenderManager(db, master, &config.Config{})
 	manager.senders["one"] = fakeSender{}

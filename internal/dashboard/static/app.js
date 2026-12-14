@@ -312,46 +312,219 @@ async function saveTrust(){
   }catch(e){toast(e.message,'error')}
 }
 
-async function loadNotifications(){
-  try{
-    const n=await api('/api/notifications');
-    const status=document.getElementById('notif_status');
-    if(status){
-      status.textContent=n.configured?('Configured: '+n.config.provider):'Not configured';
-      status.className='status-pill '+(n.configured?'status-pill--success':'status-pill--neutral');
-    }
-  }catch(e){
-    const status=document.getElementById('notif_status');
-    if(status){status.textContent='Unavailable';status.className='status-pill status-pill--error'}
-    toast(e.message,'error');
+const notificationProviders={
+  webhook:{name:'Webhook',icon:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1 0l3-3A5 5 0 0 0 13 2.9l-1.7 1.7 1.4 1.4 1.7-1.7a3 3 0 0 1 4.3 4.3l-3 3a3 3 0 0 1-4.3 0L10 13Zm4-2a5 5 0 0 0-7.1 0l-3 3A5 5 0 0 0 11 21.1l1.7-1.7-1.4-1.4-1.7 1.7a3 3 0 0 1-4.3-4.3l3-3a3 3 0 0 1 4.3 0L14 11Z"/></svg>'},
+  telegram:{name:'Telegram',icon:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.8 4.2-3.3 15.5c-.2 1.1-.9 1.4-1.8.9l-5-3.7-2.4 2.3c-.3.3-.5.5-1 .5l.4-5.1 9.3-8.4c.4-.4-.1-.6-.6-.3L6 13.2l-5-1.6c-1.1-.3-1.1-1.1.2-1.6L20.7 2.8c.9-.3 1.6.2 1.1 1.4Z"/></svg>'},
+  whatsapp:{name:'WhatsApp',icon:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 3.5A11.8 11.8 0 0 0 2 17.7L.5 23.5l6-1.6A11.8 11.8 0 0 0 20.5 3.5ZM12 21a9.7 9.7 0 0 1-4.9-1.3l-.4-.2-3.6.9 1-3.5-.3-.5A9.8 9.8 0 1 1 12 21Zm5.4-7.3c-.3-.2-1.7-.8-2-.9-.3-.1-.5-.2-.7.2-.2.3-.7.9-.9 1.1-.2.2-.3.2-.6.1-.3-.2-1.2-.4-2.3-1.4-.9-.8-1.4-1.7-1.6-2-.2-.3 0-.4.1-.6l.5-.5c.2-.2.2-.3.3-.5.1-.2 0-.4 0-.5 0-.2-.7-1.6-.9-2.1-.2-.5-.5-.4-.7-.4H8c-.2 0-.5.1-.8.4-.3.3-1 1-1 2.4s1 2.8 1.2 3c.1.2 2 3.1 4.8 4.3.7.3 1.2.5 1.6.6.7.2 1.3.2 1.8.1.6-.1 1.7-.7 1.9-1.4.2-.7.2-1.3.1-1.4-.1-.1-.3-.2-.6-.4Z"/></svg>'}
+};
+let notificationDestinations=[];
+let notificationBusy=false;
+let editingNotificationProvider='';
+let editingNotificationConfigured=false;
+
+function notificationMetadata(destination){
+  const metadata=destination.metadata||{};
+  const fields={
+    webhook:[['Host',metadata.host]],
+    telegram:[['Chat ID',metadata.chat_id],['Topic ID',metadata.message_thread_id]],
+    whatsapp:[['Phone number ID',metadata.phone_number_id],['Recipient',metadata.recipient],['Template',metadata.template],['Language',metadata.language],['Graph API',metadata.api_version],['Message format',metadata.message_format]]
+  }[destination.provider]||[];
+  return fields.filter(field=>field[1]).map(field=>
+    '<div class="notification-meta__item"><dt>'+esc(field[0])+'</dt><dd>'+esc(field[1])+'</dd></div>'
+  ).join('');
+}
+
+function renderNotificationCards(){
+  const root=document.getElementById('notification_cards');
+  if(!root)return;
+  root.innerHTML=notificationDestinations.map(destination=>{
+    const provider=notificationProviders[destination.provider];
+    if(!provider)return '';
+    const configured=destination.configured===true;
+    const enabled=destination.enabled===true;
+    const statusClass=destination.status==='Delivery error'?'status-pill--error':(enabled?'status-pill--success':'status-pill--neutral');
+    const configuredPill='<span class="status-pill '+(configured?'status-pill--info':'status-pill--neutral')+'">'+(configured?'Configured':'Not configured')+'</span>';
+    const error=destination.last_error?'<p class="notification-card__error">'+esc(destination.last_error)+'</p>':'';
+    const metadata=notificationMetadata(destination);
+    const actions=configured?
+      '<label class="notification-switch"><input type="checkbox" role="switch" data-notification-toggle="'+esc(destination.id)+'" aria-label="Enable '+esc(provider.name)+'" '+(enabled?'checked':'')+' '+(notificationBusy?'disabled':'')+'><span>'+(enabled?'Enabled':'Disabled')+'</span></label>'+
+      '<button type="button" class="button button--secondary" data-notification-action="edit" data-id="'+esc(destination.id)+'" '+(notificationBusy?'disabled':'')+'>Edit</button>'+
+      '<button type="button" class="button button--secondary" data-notification-action="test" data-id="'+esc(destination.id)+'" '+(!enabled||notificationBusy?'disabled':'')+'>Test</button>'+
+      '<button type="button" class="button button--danger" data-notification-action="remove" data-id="'+esc(destination.id)+'" '+(notificationBusy?'disabled':'')+'>Remove</button>':
+      '<button type="button" class="button button--primary" data-notification-action="add" data-id="'+esc(destination.id)+'" '+(notificationBusy?'disabled':'')+'>Add destination</button>';
+    return '<article class="notification-card">'+
+      '<div class="notification-card__header"><span class="notification-card__icon">'+provider.icon+'</span><div><h3>'+esc(provider.name)+'</h3><p>'+esc(destination.name||provider.name)+'</p></div><div class="notification-card__statuses">'+configuredPill+'<span class="status-pill '+statusClass+'">'+esc(destination.status||'Not configured')+'</span></div></div>'+
+      (configured?'<dl class="notification-meta">'+metadata+'</dl>':'<p class="notification-card__empty">Not configured. Add a destination to start sending alerts.</p>')+
+      '<div class="notification-card__counts"><span>'+esc(destination.pending||0)+' pending</span><span>'+esc(destination.delivered||0)+' delivered</span></div>'+
+      error+
+      '<div class="notification-card__actions">'+actions+'</div>'+
+      '</article>';
+  }).join('');
+  if(!notificationDestinations.length){
+    root.innerHTML='<div class="loading-state muted">No notification providers are available.</div>';
   }
 }
 
-async function saveNotification(){
-  const provider=document.getElementById('np_provider').value;
-  const body={
-    provider,
-    webhook_url:document.getElementById('np_webhook').value,
-    credential:document.getElementById('np_credential').value,
-    telegram:{chat_id:document.getElementById('np_chatid').value},
-    whatsapp:{
-      phone_number_id:document.getElementById('np_wa_phone').value,
-      recipient:document.getElementById('np_wa_to').value,
-      template:document.getElementById('np_wa_tpl').value,
-      language:document.getElementById('np_wa_lang').value,
-      api_version:document.getElementById('np_wa_ver').value
-    }
-  };
-  try{
-    await api('/api/notifications',{method:'POST',body:JSON.stringify(body)});
-    document.getElementById('np_credential').value='';
-    toast('Notification configuration saved','success');
-    loadNotifications();
-  }catch(e){toast(e.message,'error')}
+function setNotificationBusy(busy){
+  notificationBusy=busy;
+  renderNotificationCards();
+  document.querySelectorAll('#notification_editor input, #notification_editor select').forEach(control=>{
+    control.disabled=busy;
+  });
+  const save=document.getElementById('notification_editor_save');
+  if(save)save.disabled=busy;
+  const cancel=document.getElementById('notification_editor_cancel');
+  if(cancel)cancel.disabled=busy;
+  const close=document.getElementById('notification_editor_close');
+  if(close)close.disabled=busy;
 }
 
-async function testNotification(){
-  try{await api('/api/notifications/test',{method:'POST'});toast('Test notification sent','success')}catch(e){toast(e.message,'error')}
+async function loadNotifications(silent){
+  const status=document.getElementById('notif_status');
+  const root=document.getElementById('notification_cards');
+  try{
+    const response=await api('/api/notifications');
+    notificationDestinations=response.destinations||[];
+    renderNotificationCards();
+    if(status){
+      const count=notificationDestinations.filter(destination=>destination.configured).length;
+      status.textContent=count?count+' destination'+(count===1?'':'s')+' configured':'No destinations configured';
+      status.className='status-pill '+(count?'status-pill--success':'status-pill--neutral');
+    }
+  }catch(error){
+    if(status){status.textContent='Unavailable';status.className='status-pill status-pill--error'}
+    if(root)root.innerHTML='<div class="loading-state bad">'+esc(error.message)+'</div>';
+    if(!silent)toast(error.message,'error');
+  }
+}
+
+function openNotificationEditor(providerID){
+  const destination=notificationDestinations.find(item=>item.id===providerID);
+  editingNotificationProvider=providerID;
+  editingNotificationConfigured=Boolean(destination&&destination.configured);
+  const provider=notificationProviders[providerID];
+  if(!provider)return;
+  document.getElementById('notification_editor_title').textContent=(editingNotificationConfigured?'Edit ':'Add ')+provider.name+' destination';
+  document.getElementById('notif_name').value=editingNotificationConfigured?(destination.name||provider.name):provider.name;
+  document.querySelectorAll('[data-provider-fields]').forEach(section=>{
+    section.hidden=section.dataset.providerFields!==providerID;
+  });
+  document.getElementById('notif_webhook_url').value='';
+  document.getElementById('notif_webhook_hint').textContent=editingNotificationConfigured&&destination.metadata&&destination.metadata.host?
+    'Saved URL host: '+destination.metadata.host+'. Leave blank to keep the saved URL.':
+    'The saved URL is never displayed. Enter an HTTPS URL.';
+  document.getElementById('notif_telegram_chat_id').value=editingNotificationConfigured?(destination.metadata.chat_id||''):'';
+  document.getElementById('notif_telegram_topic_id').value=editingNotificationConfigured?(destination.metadata.message_thread_id||''):'';
+  document.getElementById('notif_telegram_credential').value='';
+  document.getElementById('notif_telegram_credential_hint').textContent=editingNotificationConfigured&&destination.credential_set?
+    'Credential saved. Leave blank to keep it.':'Enter the Telegram bot token.';
+  document.getElementById('notif_whatsapp_phone').value=editingNotificationConfigured?(destination.metadata.phone_number_id||''):'';
+  document.getElementById('notif_whatsapp_recipient').value=editingNotificationConfigured?(destination.metadata.recipient||''):'';
+  document.getElementById('notif_whatsapp_template').value=editingNotificationConfigured?(destination.metadata.template||''):'';
+  document.getElementById('notif_whatsapp_language').value=editingNotificationConfigured?(destination.metadata.language||'en_US'):'en_US';
+  document.getElementById('notif_whatsapp_version').value=editingNotificationConfigured?(destination.metadata.api_version||'v27.0'):'v27.0';
+  document.getElementById('notif_whatsapp_format').value=editingNotificationConfigured?(destination.metadata.message_format||'single_message'):'single_message';
+  document.getElementById('notif_whatsapp_credential').value='';
+  document.getElementById('notif_whatsapp_credential_hint').textContent=editingNotificationConfigured&&destination.credential_set?
+    'Credential saved. Leave blank to keep it.':'Enter the WhatsApp access token.';
+  document.getElementById('notification_editor').showModal();
+}
+
+async function saveNotification(){
+  const provider=editingNotificationProvider;
+  if(!provider)return;
+  const body={provider,name:document.getElementById('notif_name').value};
+  if(provider==='webhook'){
+    body.webhook_url=document.getElementById('notif_webhook_url').value;
+  }else if(provider==='telegram'){
+    body.credential=document.getElementById('notif_telegram_credential').value;
+    body.telegram={
+      chat_id:document.getElementById('notif_telegram_chat_id').value,
+      message_thread_id:document.getElementById('notif_telegram_topic_id').value
+    };
+  }else if(provider==='whatsapp'){
+    body.credential=document.getElementById('notif_whatsapp_credential').value;
+    body.whatsapp={
+      phone_number_id:document.getElementById('notif_whatsapp_phone').value,
+      recipient:document.getElementById('notif_whatsapp_recipient').value,
+      template:document.getElementById('notif_whatsapp_template').value,
+      language:document.getElementById('notif_whatsapp_language').value,
+      api_version:document.getElementById('notif_whatsapp_version').value,
+      message_format:document.getElementById('notif_whatsapp_format').value
+    };
+  }
+  setNotificationBusy(true);
+  try{
+    const path=editingNotificationConfigured?'/api/notifications/'+encodeURIComponent(provider):'/api/notifications';
+    await api(path,{method:editingNotificationConfigured?'PUT':'POST',body:JSON.stringify(body)});
+    document.getElementById('notification_editor').close();
+    toast('Notification destination saved','success');
+    await loadNotifications(true);
+  }catch(error){
+    toast(error.message,'error');
+  }finally{
+    setNotificationBusy(false);
+  }
+}
+
+async function updateNotificationEnabled(id,enabled){
+  setNotificationBusy(true);
+  try{
+    await api('/api/notifications/'+encodeURIComponent(id)+'/enabled',{method:'PATCH',body:JSON.stringify({enabled})});
+    toast(enabled?'Destination enabled':'Destination disabled','success');
+    await loadNotifications(true);
+  }catch(error){
+    toast(error.message,'error');
+    await loadNotifications(true);
+  }finally{
+    setNotificationBusy(false);
+  }
+}
+
+async function testNotification(id){
+  setNotificationBusy(true);
+  try{
+    await api('/api/notifications/'+encodeURIComponent(id)+'/test',{method:'POST'});
+    toast('Test notification sent','success');
+    await loadNotifications(true);
+  }catch(error){
+    toast(error.message,'error');
+  }finally{
+    setNotificationBusy(false);
+  }
+}
+
+async function removeNotification(id){
+  const destination=notificationDestinations.find(item=>item.id===id);
+  if(!destination||!window.confirm('Remove the '+(destination.name||destination.provider)+' destination?'))return;
+  setNotificationBusy(true);
+  try{
+    await api('/api/notifications/'+encodeURIComponent(id),{method:'DELETE'});
+    toast('Notification destination removed','success');
+    await loadNotifications(true);
+  }catch(error){
+    toast(error.message,'error');
+  }finally{
+    setNotificationBusy(false);
+  }
+}
+
+function handleNotificationAction(event){
+  const button=event.target.closest('[data-notification-action]');
+  if(!button||notificationBusy)return;
+  const id=button.dataset.id;
+  switch(button.dataset.notificationAction){
+  case 'add':
+  case 'edit':
+    openNotificationEditor(id);
+    break;
+  case 'test':
+    testNotification(id);
+    break;
+  case 'remove':
+    removeNotification(id);
+    break;
+  }
 }
 
 async function changePassword(){
@@ -372,7 +545,20 @@ document.addEventListener('DOMContentLoaded',()=>{
   if(p==='/overview')loadOverview();
   if(p==='/events')loadEvents();
   if(p==='/trust')loadTrust();
-  if(p==='/notifications')loadNotifications();
+  if(p==='/notifications'){
+    loadNotifications();
+    const cards=document.getElementById('notification_cards');
+    if(cards){
+      cards.addEventListener('click',handleNotificationAction);
+      cards.addEventListener('change',event=>{
+        const toggle=event.target.closest('[data-notification-toggle]');
+        if(toggle)updateNotificationEnabled(toggle.dataset.notificationToggle,toggle.checked);
+      });
+    }
+    document.getElementById('notification_editor_save').addEventListener('click',saveNotification);
+    document.getElementById('notification_editor_cancel').addEventListener('click',()=>document.getElementById('notification_editor').close());
+    document.getElementById('notification_editor_close').addEventListener('click',()=>document.getElementById('notification_editor').close());
+  }
   const applyFilters=document.getElementById('apply_event_filters');
   if(applyFilters)applyFilters.addEventListener('click',loadEvents);
   const eventsBody=document.getElementById('events_body');
@@ -423,10 +609,6 @@ document.addEventListener('DOMContentLoaded',()=>{
       if(!list.querySelector('.trust-entry'))renderTrustList(kind,[]);
     }));
   }
-  const saveNotifications=document.getElementById('save_notification');
-  if(saveNotifications)saveNotifications.addEventListener('click',saveNotification);
-  const testNotifications=document.getElementById('test_notification');
-  if(testNotifications)testNotifications.addEventListener('click',testNotification);
   const changePasswordButton=document.getElementById('change_password');
   if(changePasswordButton)changePasswordButton.addEventListener('click',changePassword);
 });

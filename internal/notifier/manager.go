@@ -68,19 +68,60 @@ func (m *SenderManager) Reload(ctx context.Context) error {
 func (m *SenderManager) SaveDestination(ctx context.Context, destination store.NotificationDestination) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.migrateLegacy(ctx); err != nil {
+		return fmt.Errorf("migrate notification configuration: %w", err)
+	}
+	destinations, err := store.ListNotificationDestinations(ctx, m.db, false)
+	if err != nil {
+		return fmt.Errorf("load notification destinations: %w", err)
+	}
+	replaced := false
+	for i := range destinations {
+		if destinations[i].ID == destination.ID {
+			destinations[i] = destination
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		destinations = append(destinations, destination)
+	}
+	candidate, err := m.buildSenders(destinations)
+	if err != nil {
+		return err
+	}
 	if err := store.SaveNotificationDestination(ctx, m.db, destination); err != nil {
 		return err
 	}
-	return m.reloadLocked(ctx)
+	m.senders = candidate
+	return nil
 }
 
 func (m *SenderManager) RemoveDestination(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.migrateLegacy(ctx); err != nil {
+		return fmt.Errorf("migrate notification configuration: %w", err)
+	}
+	destinations, err := store.ListNotificationDestinations(ctx, m.db, false)
+	if err != nil {
+		return fmt.Errorf("load notification destinations: %w", err)
+	}
+	remaining := make([]store.NotificationDestination, 0, len(destinations))
+	for _, destination := range destinations {
+		if destination.ID != id {
+			remaining = append(remaining, destination)
+		}
+	}
+	candidate, err := m.buildSenders(remaining)
+	if err != nil {
+		return err
+	}
 	if err := store.RemoveNotificationDestination(ctx, m.db, id); err != nil {
 		return err
 	}
-	return m.reloadLocked(ctx)
+	m.senders = candidate
+	return nil
 }
 
 func (m *SenderManager) reloadLocked(ctx context.Context) error {
@@ -91,6 +132,15 @@ func (m *SenderManager) reloadLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load notification destinations: %w", err)
 	}
+	candidate, err := m.buildSenders(destinations)
+	if err != nil {
+		return err
+	}
+	m.senders = candidate
+	return nil
+}
+
+func (m *SenderManager) buildSenders(destinations []store.NotificationDestination) (map[string]Sender, error) {
 	candidate := make(map[string]Sender, len(destinations))
 	for _, destination := range destinations {
 		if !destination.Enabled {
@@ -98,12 +148,11 @@ func (m *SenderManager) reloadLocked(ctx context.Context) error {
 		}
 		sender, err := m.senderFor(destination)
 		if err != nil {
-			return fmt.Errorf("configure %s notification destination: %w", destination.Provider, err)
+			return nil, fmt.Errorf("configure %s notification destination: %w", destination.Provider, err)
 		}
 		candidate[destination.ID] = sender
 	}
-	m.senders = candidate
-	return nil
+	return candidate, nil
 }
 
 type storedDestination struct {

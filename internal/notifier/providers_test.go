@@ -3,11 +3,14 @@ package notifier
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/events"
@@ -90,6 +93,201 @@ func TestMissingChatCredentials(t *testing.T) {
 	for _, name := range []string{"telegram", "whatsapp"} {
 		if _, err := Remote(config.NotificationConfig{Provider: name}); err == nil {
 			t.Fatalf("%s accepted missing credentials", name)
+		}
+	}
+}
+
+func TestTelegramTopicPayload(t *testing.T) {
+	t.Setenv("TAILWATCH_TELEGRAM_BOT_TOKEN", "123456:local_test")
+	event := events.Event{Session: events.Session{ID: "topic-event", SSHServer: events.OpenSSH}}
+	for _, test := range []struct {
+		name        string
+		topic       string
+		wantPresent bool
+		wantValue   float64
+	}{
+		{name: "without topic"},
+		{name: "with topic", topic: "98765", wantPresent: true, wantValue: 98765},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sender, err := newTelegram("-10042", test.topic, "123456:local_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sender.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var payload map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				value, exists := payload["message_thread_id"]
+				if exists != test.wantPresent {
+					t.Fatalf("message_thread_id present=%v, want %v", exists, test.wantPresent)
+				}
+				if exists && value != test.wantValue {
+					t.Fatalf("message_thread_id=%v, want %v", value, test.wantValue)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`)), Header: make(http.Header)}, nil
+			})
+			if err := sender.Send(context.Background(), event); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, topic := range []string{"0", "-1", "abc", "9223372036854775808"} {
+		if _, err := newTelegram("-10042", topic, "123456:local_test"); err == nil {
+			t.Errorf("accepted invalid Telegram topic ID %q", topic)
+		}
+	}
+}
+
+func TestWhatsAppSingleAndLegacyMessageFormats(t *testing.T) {
+	event := events.Event{
+		Session: events.Session{
+			ID: "single-event", Timestamp: time.Date(2026, 12, 14, 14, 37, 0, 0, time.UTC),
+			Server: "edge", SSHServer: events.OpenSSH, SSHUsername: "deploy",
+		},
+		Decision: events.Decision{TrustClassification: events.Trusted, Severity: events.SeverityNormal},
+	}
+	for _, format := range []string{"single_message", ""} {
+		t.Run("format_"+format, func(t *testing.T) {
+			sender, err := newWhatsApp(config.WhatsAppConfig{
+				PhoneNumberID: "1234", Recipient: "15550100000", Template: "login_alert",
+				Language: "en_US", APIVersion: "v27.0", MessageFormat: format,
+			}, "WHATSAPP_ACCESS_SECRET")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sender.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var payload struct {
+					Template struct {
+						Components []struct {
+							Parameters []struct {
+								Type string `json:"type"`
+								Text string `json:"text"`
+							} `json:"parameters"`
+						} `json:"components"`
+					} `json:"template"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if len(payload.Template.Components) != 1 || len(payload.Template.Components[0].Parameters) != 1 {
+					t.Fatalf("single-message parameters=%+v", payload.Template.Components)
+				}
+				parameter := payload.Template.Components[0].Parameters[0]
+				if parameter.Type != "text" || parameter.Text != message(event) {
+					t.Fatalf("single-message parameter=%+v", parameter)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"messages":[{"id":"wamid.test"}]}`)), Header: make(http.Header)}, nil
+			})
+			if err := sender.Send(context.Background(), event); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestWhatsAppStructuredPayloadAndSafeFallbacks(t *testing.T) {
+	token := "WHATSAPP_ACCESS_SECRET"
+	cfg := config.WhatsAppConfig{
+		PhoneNumberID: "1234", Recipient: "15550100000", Template: "login_alert",
+		Language: "en_US", APIVersion: "v27.0", MessageFormat: "structured",
+	}
+	tests := []struct {
+		name  string
+		event events.Event
+		want  []string
+	}{
+		{
+			name: "ordered event fields",
+			event: events.Event{
+				Session: events.Session{
+					Timestamp: time.Date(2026, 12, 14, 14, 37, 0, 0, time.FixedZone("test", 3600)),
+					Server:    "edge", SSHServer: events.OpenSSH, SSHUsername: "deploy",
+					SourceIP: netip.MustParseAddr("192.0.2.9"),
+				},
+				Decision: events.Decision{TrustClassification: events.External, Severity: events.SeverityCritical},
+			},
+			want: []string{"edge", "deploy", "192.0.2.9", "OpenSSH", "EXTERNAL · CRITICAL", "2026-12-14 13:37:00 UTC"},
+		},
+		{
+			name:  "missing fields",
+			event: events.Event{},
+			want:  []string{"Unknown server", "Unknown account", "Unknown address", "Unknown access method", "UNKNOWN · UNKNOWN", "Unknown time"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sender, err := newWhatsApp(cfg, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sender.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != "https://graph.facebook.com/v27.0/1234/messages" {
+					t.Fatalf("request URL=%q", req.URL)
+				}
+				if got := req.Header.Get("Authorization"); got != "Bearer "+token {
+					t.Fatalf("authorization header=%q", got)
+				}
+				data, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(data), token) {
+					t.Fatal("request body exposed the access token")
+				}
+				var payload struct {
+					Template struct {
+						Components []struct {
+							Parameters []struct {
+								Type string `json:"type"`
+								Text string `json:"text"`
+							} `json:"parameters"`
+						} `json:"components"`
+					} `json:"template"`
+				}
+				if err := json.Unmarshal(data, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if len(payload.Template.Components) != 1 || len(payload.Template.Components[0].Parameters) != 6 {
+					t.Fatalf("structured parameters=%+v", payload.Template.Components)
+				}
+				for i, parameter := range payload.Template.Components[0].Parameters {
+					if parameter.Type != "text" || parameter.Text != test.want[i] {
+						t.Errorf("parameter[%d]=%+v, want text %q", i, parameter, test.want[i])
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"messages":[{"id":"wamid.test"}]}`)), Header: make(http.Header)}, nil
+			})
+			if err := sender.Send(context.Background(), test.event); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestWhatsAppProviderErrorsDoNotExposeAccessToken(t *testing.T) {
+	token := "WHATSAPP_ACCESS_SECRET"
+	sender, err := newWhatsApp(config.WhatsAppConfig{
+		PhoneNumberID: "1234", Recipient: "15550100000", Template: "login_alert",
+		Language: "en_US", APIVersion: "v27.0",
+	}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transportErr := range []error{
+		nil,
+		errors.New("provider transport failure: " + token),
+	} {
+		sender.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if transportErr != nil {
+				return nil, transportErr
+			}
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{"error":"` + token + `"}`)), Header: make(http.Header)}, nil
+		})
+		err := sender.Send(context.Background(), events.Event{})
+		if err == nil || strings.Contains(err.Error(), token) {
+			t.Fatalf("provider error exposed token: %v", err)
 		}
 	}
 }

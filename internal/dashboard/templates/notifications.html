@@ -17,50 +17,87 @@
           <h1>Notifications</h1>
           <p class="page-description">Configure where accepted SSH login events are sent.</p>
         </div>
+        <span class="status-pill status-pill--neutral" id="notif_status" aria-live="polite">Loading…</span>
       </header>
 
-      <section class="panel form-panel">
-        <div class="panel__header">
-          <div><p class="eyebrow">Remote channel</p><h2>Notification provider</h2></div>
-          <span class="status-pill status-pill--neutral" id="notif_status">Loading…</span>
+      <section class="notification-intro">
+        <div>
+          <h2>Delivery destinations</h2>
+          <p>Each provider can be configured and enabled independently.</p>
         </div>
-        <div class="form-grid form-grid--notifications">
-          <label class="field">Provider
-            <select id="np_provider"><option value="stdout">stdout</option><option value="webhook">Webhook</option><option value="telegram">Telegram</option><option value="whatsapp">WhatsApp</option></select>
+        <p class="field__hint">Credentials are encrypted at rest and never returned by the dashboard API.</p>
+      </section>
+
+      <div class="notification-cards" id="notification_cards" aria-live="polite">
+        <div class="loading-state"><span class="spinner"></span>Loading destinations…</div>
+      </div>
+
+      <dialog class="notification-dialog" id="notification_editor" aria-labelledby="notification_editor_title">
+        <div class="notification-dialog__header">
+          <div>
+            <p class="eyebrow">Destination settings</p>
+            <h2 id="notification_editor_title">Configure provider</h2>
+          </div>
+          <button type="button" class="detail-close" id="notification_editor_close" aria-label="Close editor">×</button>
+        </div>
+        <div class="form-stack">
+          <label class="field">Friendly name
+            <input id="notif_name" maxlength="80" autocomplete="off" placeholder="For example, Operations">
           </label>
-          <label class="field">Webhook URL
-            <input id="np_webhook" placeholder="https://example.com/tailwatch">
-          </label>
-          <label class="field">Telegram chat ID
-            <input id="np_chatid" placeholder="-1000000000000">
-          </label>
-          <label class="field">Bot token / access token
-            <input id="np_credential" type="password" autocomplete="off" placeholder="Stored securely">
-          </label>
-          <label class="field">WhatsApp phone number ID
-            <input id="np_wa_phone" placeholder="Phone number ID">
-          </label>
-          <label class="field">Recipient
-            <input id="np_wa_to" placeholder="+15550000000">
-          </label>
-          <label class="field">Template
-            <input id="np_wa_tpl" placeholder="vps_login">
-          </label>
-          <label class="field">Language
-            <input id="np_wa_lang" value="en_US">
-          </label>
-          <label class="field">API version
-            <input id="np_wa_ver" value="v23.0">
-          </label>
+
+          <div data-provider-fields="webhook" hidden>
+            <label class="field">HTTPS webhook URL
+              <input id="notif_webhook_url" type="url" autocomplete="url" placeholder="https://example.com/webhook">
+              <span class="field__hint" id="notif_webhook_hint">The saved URL is never displayed. Leave blank to keep it.</span>
+            </label>
+          </div>
+
+          <div class="notification-fields" data-provider-fields="telegram" hidden>
+            <label class="field">Chat ID
+              <input id="notif_telegram_chat_id" autocomplete="off" placeholder="-1000000000000">
+            </label>
+            <label class="field">Topic ID <span class="field__hint">Optional Telegram forum topic</span>
+              <input id="notif_telegram_topic_id" inputmode="numeric" autocomplete="off" placeholder="123">
+            </label>
+            <label class="field">Bot token
+              <input id="notif_telegram_credential" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved credential">
+              <span class="field__hint" id="notif_telegram_credential_hint">Leave blank to keep the saved credential.</span>
+            </label>
+          </div>
+
+          <div class="notification-fields" data-provider-fields="whatsapp" hidden>
+            <label class="field">Phone number ID
+              <input id="notif_whatsapp_phone" autocomplete="off">
+            </label>
+            <label class="field">Access token
+              <input id="notif_whatsapp_credential" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved credential">
+              <span class="field__hint" id="notif_whatsapp_credential_hint">Leave blank to keep the saved credential.</span>
+            </label>
+            <label class="field">Recipient
+              <input id="notif_whatsapp_recipient" inputmode="numeric" autocomplete="off">
+            </label>
+            <label class="field">Approved template name
+              <input id="notif_whatsapp_template" autocomplete="off" placeholder="login_alert">
+            </label>
+            <label class="field">Language
+              <input id="notif_whatsapp_language" autocomplete="off" value="en_US">
+            </label>
+            <label class="field">Graph API version
+              <input id="notif_whatsapp_version" autocomplete="off" value="v27.0">
+            </label>
+            <label class="field">Message format
+              <select id="notif_whatsapp_format">
+                <option value="single_message">Single message</option>
+                <option value="structured">Structured (six fields)</option>
+              </select>
+            </label>
+          </div>
         </div>
         <div class="panel__footer">
-          <button type="button" class="button button--primary" id="save_notification">Save configuration</button>
-          <button type="button" class="button button--secondary" id="test_notification">Send test</button>
+          <button type="button" class="button button--secondary" id="notification_editor_cancel">Cancel</button>
+          <button type="button" class="button button--primary" id="notification_editor_save">Save destination</button>
         </div>
-      </section>
-      <aside class="notice notice--muted">
-        Credentials are encrypted at rest and are never returned by the dashboard API.
-      </aside>
+      </dialog>
     </main>
   </div>
   <div class="toast-region" id="toast_region" aria-live="polite"></div>

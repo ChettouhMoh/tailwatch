@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -181,9 +182,18 @@ func TestDashboardChangePasswordAndSecretMasking(t *testing.T) {
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("save telegram: %d", r.StatusCode)
 	}
-	raw, _, _ := store.GetSetting(context.Background(), db, "notification_config")
-	if strings.Contains(raw, "SECRET-TOKEN") {
-		t.Fatal("plaintext credential stored in database")
+	destination, ok, err := store.GetNotificationDestination(context.Background(), db, "telegram")
+	if err != nil || !ok {
+		t.Fatalf("load saved Telegram destination: ok=%v err=%v", ok, err)
+	}
+	var stored struct {
+		Credential string `json:"credential"`
+	}
+	if err := json.Unmarshal([]byte(destination.Config), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Credential == "" || strings.Contains(destination.Config, "SECRET-TOKEN") {
+		t.Fatal("Telegram credential was not stored as ciphertext")
 	}
 	// Bad token rejected.
 	r = doJSON("/api/notifications", `{"provider":"telegram","credential":"bad","telegram":{"chat_id":"42"}}`)
@@ -451,13 +461,44 @@ func TestDashboardTemplatesAndRoutesUseExternalScripts(t *testing.T) {
 	for _, binding := range []string{
 		"addEventListener('click',loadEvents)",
 		"addEventListener('click',saveTrust)",
-		"addEventListener('click',saveNotification)",
-		"addEventListener('click',testNotification)",
+		"cards.addEventListener('click',handleNotificationAction)",
+		"cards.addEventListener('change'",
 		"addEventListener('click',changePassword)",
 		"api('/api/trust',{method:'POST'",
+		"window.confirm(",
 	} {
 		if !strings.Contains(string(appJS), binding) {
 			t.Errorf("app.js is missing expected interaction %s", binding)
+		}
+	}
+	for _, endpoint := range []string{
+		"method:editingNotificationConfigured?'PUT':'POST'",
+		"method:'PATCH'",
+		"method:'DELETE'",
+		"'/test'",
+	} {
+		if !strings.Contains(string(appJS), endpoint) {
+			t.Errorf("app.js is missing notification API behavior %s", endpoint)
+		}
+	}
+	if strings.Contains(string(appJS), "api('/api/notifications/test'") {
+		t.Error("notification tests must be routed to one selected destination")
+	}
+	notificationTemplate, err := assets.ReadFile("templates/notifications.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, markup := range []string{
+		`id="notification_cards"`,
+		`id="notification_editor"`,
+		`data-provider-fields="webhook"`,
+		`data-provider-fields="telegram"`,
+		`data-provider-fields="whatsapp"`,
+		`id="notif_whatsapp_format"`,
+		`Leave blank to keep the saved credential`,
+	} {
+		if !strings.Contains(string(notificationTemplate), markup) {
+			t.Errorf("notifications page is missing %q", markup)
 		}
 	}
 
@@ -488,5 +529,255 @@ func TestDashboardTemplatesAndRoutesUseExternalScripts(t *testing.T) {
 		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline") {
 			t.Errorf("%s has unexpected CSP %q", path, csp)
 		}
+	}
+}
+
+func TestNotificationDestinationAPICRUDAndSecretRedaction(t *testing.T) {
+	s, db := newServer(t)
+	jar := &cookieJar{}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	jar.base = srv.URL
+	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	if _, err := client.PostForm(srv.URL+"/login", url.Values{
+		"username": {"admin"}, "password": {"correct horse battery"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	request := func(method, path, body string, csrf bool) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if csrf {
+			req.Header.Set("X-CSRF-Token", csrfFromJar(jar))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, data
+	}
+
+	for _, body := range []string{
+		`{"provider":"webhook","name":"Ops hook","webhook_url":"https://hooks.example.test/secret/WEBHOOK_SECRET"}`,
+		`{"provider":"telegram","name":"Ops chat","credential":"123456:TELEGRAM_SECRET","telegram":{"chat_id":"-10042","message_thread_id":"8"}}`,
+		`{"provider":"whatsapp","name":"Ops WhatsApp","credential":"WHATSAPP_ACCESS_SECRET","whatsapp":{"phone_number_id":"1234","recipient":"15550100000","template":"login_alert","language":"en_US"}}`,
+	} {
+		resp, data := request(http.MethodPost, "/api/notifications", body, true)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("save destination status=%d body=%s", resp.StatusCode, data)
+		}
+	}
+
+	resp, data := request(http.MethodGet, "/api/notifications", "", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list destinations status=%d body=%s", resp.StatusCode, data)
+	}
+	for _, secret := range []string{"WEBHOOK_SECRET", "TELEGRAM_SECRET", "WHATSAPP_ACCESS_SECRET"} {
+		if strings.Contains(string(data), secret) {
+			t.Fatalf("GET response exposed secret %q: %s", secret, data)
+		}
+	}
+	for _, id := range []string{"webhook", "telegram", "whatsapp"} {
+		destination, ok, err := store.GetNotificationDestination(context.Background(), db, id)
+		if err != nil || !ok {
+			t.Fatalf("load persisted %s destination: ok=%v err=%v", id, ok, err)
+		}
+		var stored struct {
+			WebhookURL string `json:"webhook_url"`
+			Credential string `json:"credential"`
+		}
+		if err := json.Unmarshal([]byte(destination.Config), &stored); err != nil {
+			t.Fatal(err)
+		}
+		for _, ciphertext := range []string{stored.WebhookURL, stored.Credential} {
+			if ciphertext != "" && strings.Contains(string(data), ciphertext) {
+				t.Fatalf("GET response exposed encrypted %s credentials", id)
+			}
+		}
+	}
+	var list struct {
+		Destinations []struct {
+			ID         string            `json:"id"`
+			Name       string            `json:"name"`
+			Configured bool              `json:"configured"`
+			Enabled    bool              `json:"enabled"`
+			Metadata   map[string]string `json:"metadata"`
+			Credential bool              `json:"credential_set"`
+		} `json:"destinations"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Destinations) != 3 {
+		t.Fatalf("expected all three provider cards, got %d", len(list.Destinations))
+	}
+	byID := make(map[string]struct {
+		name       string
+		configured bool
+		enabled    bool
+		metadata   map[string]string
+		credential bool
+	}, 3)
+	for _, destination := range list.Destinations {
+		byID[destination.ID] = struct {
+			name       string
+			configured bool
+			enabled    bool
+			metadata   map[string]string
+			credential bool
+		}{destination.Name, destination.Configured, destination.Enabled, destination.Metadata, destination.Credential}
+	}
+	for _, id := range []string{"webhook", "telegram", "whatsapp"} {
+		destination := byID[id]
+		if !destination.configured || !destination.enabled {
+			t.Fatalf("%s not independently configured and enabled: %+v", id, destination)
+		}
+	}
+	if byID["webhook"].metadata["host"] != "hooks.example.test" ||
+		byID["webhook"].metadata["url"] != "" || byID["telegram"].metadata["chat_id"] != "-10042" ||
+		byID["telegram"].metadata["message_thread_id"] != "8" ||
+		byID["whatsapp"].metadata["api_version"] != "v27.0" ||
+		byID["telegram"].credential != true || byID["whatsapp"].credential != true {
+		t.Fatalf("unsafe or incomplete destination metadata: %+v", byID)
+	}
+
+	webhook, _, err := store.GetNotificationDestination(context.Background(), db, "webhook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var originalWebhook struct {
+		WebhookURL  string `json:"webhook_url"`
+		WebhookHost string `json:"webhook_host"`
+	}
+	if err := json.Unmarshal([]byte(webhook.Config), &originalWebhook); err != nil {
+		t.Fatal(err)
+	}
+	resp, data = request(http.MethodPut, "/api/notifications/webhook",
+		`{"provider":"webhook","name":"Updated hook"}`, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("edit webhook status=%d body=%s", resp.StatusCode, data)
+	}
+	webhook, _, err = store.GetNotificationDestination(context.Background(), db, "webhook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updatedWebhook struct {
+		WebhookURL  string `json:"webhook_url"`
+		WebhookHost string `json:"webhook_host"`
+	}
+	if err := json.Unmarshal([]byte(webhook.Config), &updatedWebhook); err != nil {
+		t.Fatal(err)
+	}
+	if updatedWebhook.WebhookURL != originalWebhook.WebhookURL ||
+		updatedWebhook.WebhookHost != originalWebhook.WebhookHost {
+		t.Fatal("editing webhook metadata replaced its saved URL")
+	}
+
+	telegram, ok, err := store.GetNotificationDestination(context.Background(), db, "telegram")
+	if err != nil || !ok {
+		t.Fatalf("load Telegram config: ok=%v err=%v", ok, err)
+	}
+	var originalTelegram struct {
+		Credential string `json:"credential"`
+	}
+	if err := json.Unmarshal([]byte(telegram.Config), &originalTelegram); err != nil {
+		t.Fatal(err)
+	}
+	resp, data = request(http.MethodPut, "/api/notifications/telegram",
+		`{"provider":"telegram","name":"Updated chat","telegram":{"chat_id":"-10043","message_thread_id":"9"}}`, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("edit Telegram status=%d body=%s", resp.StatusCode, data)
+	}
+	telegram, _, err = store.GetNotificationDestination(context.Background(), db, "telegram")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updatedTelegram struct {
+		Credential string `json:"credential"`
+		Telegram   struct {
+			ChatID          string `json:"chat_id"`
+			MessageThreadID string `json:"message_thread_id"`
+		} `json:"telegram"`
+	}
+	if err := json.Unmarshal([]byte(telegram.Config), &updatedTelegram); err != nil {
+		t.Fatal(err)
+	}
+	if updatedTelegram.Credential != originalTelegram.Credential ||
+		updatedTelegram.Telegram.ChatID != "-10043" || updatedTelegram.Telegram.MessageThreadID != "9" {
+		t.Fatalf("edit did not preserve the saved credential and fields: %+v", updatedTelegram)
+	}
+
+	whatsAppEdit := `{"provider":"whatsapp","whatsapp":{"phone_number_id":"1234","recipient":"15550100000","template":"login_alert","language":"en_US","api_version":"v23.0"}}`
+	resp, data = request(http.MethodPut, "/api/notifications/whatsapp", whatsAppEdit, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set existing WhatsApp version status=%d body=%s", resp.StatusCode, data)
+	}
+	whatsAppEdit = `{"provider":"whatsapp","whatsapp":{"phone_number_id":"1234","recipient":"15550100000","template":"login_alert","language":"en_US"}}`
+	resp, data = request(http.MethodPut, "/api/notifications/whatsapp", whatsAppEdit, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("preserve existing WhatsApp version status=%d body=%s", resp.StatusCode, data)
+	}
+	whatsApp, _, err := store.GetNotificationDestination(context.Background(), db, "whatsapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var storedWhatsApp struct {
+		Credential string `json:"credential"`
+		WhatsApp   struct {
+			APIVersion string `json:"api_version"`
+		} `json:"whatsapp"`
+	}
+	if err := json.Unmarshal([]byte(whatsApp.Config), &storedWhatsApp); err != nil {
+		t.Fatal(err)
+	}
+	if storedWhatsApp.WhatsApp.APIVersion != "v23.0" || storedWhatsApp.Credential == "" {
+		t.Fatalf("WhatsApp edit lost the saved version or credential: %+v", storedWhatsApp)
+	}
+
+	resp, data = request(http.MethodPatch, "/api/notifications/telegram/enabled", `{"enabled":false}`, false)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("PATCH without CSRF status=%d body=%s", resp.StatusCode, data)
+	}
+	resp, data = request(http.MethodPatch, "/api/notifications/telegram/enabled", `{"enabled":false}`, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable Telegram status=%d body=%s", resp.StatusCode, data)
+	}
+	resp, data = request(http.MethodDelete, "/api/notifications/webhook", "", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("remove webhook status=%d body=%s", resp.StatusCode, data)
+	}
+
+	resp, data = request(http.MethodGet, "/api/notifications", "", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh destinations status=%d body=%s", resp.StatusCode, data)
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	final := make(map[string]struct {
+		configured bool
+		enabled    bool
+	}, 3)
+	for _, destination := range list.Destinations {
+		final[destination.ID] = struct {
+			configured bool
+			enabled    bool
+		}{destination.Configured, destination.Enabled}
+	}
+	if final["webhook"].configured || final["telegram"].enabled ||
+		!final["whatsapp"].configured || !final["whatsapp"].enabled {
+		t.Fatalf("per-destination changes affected another provider: %+v", final)
 	}
 }
