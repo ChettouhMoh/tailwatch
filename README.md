@@ -1,99 +1,161 @@
 # Tailwatch
 
-Tailwatch is a small, self-hosted SSH monitoring application for Linux VPS servers. It records **every successful SSH login** it observes, resolves Tailscale identity where possible, classifies trust, keeps a persistent event history, and delivers notifications. Everything runs as one Go binary with one systemd service and an embedded, authenticated web dashboard.
+Tailwatch is a self-hosted Linux service that records successful SSH logins observed in the system journal or the Tailscale audit log. It enriches events with Tailscale peer information when available, classifies trust, stores event history in SQLite, and can deliver alerts to configured destinations. The application is a Go binary with an embedded authenticated dashboard and a systemd service.
 
-> This release monitors **successful authentication only**. Failed SSH attempts, Netstack-based instrumentation, and session-end events are future work and are not implemented or claimed.
+Tailwatch monitors successful authentication events only. It does not monitor failed SSH attempts, record commands, or report session-end events.
 
-## Install on Ubuntu
+## Contents
 
-On an Ubuntu Server VPS with systemd 249+ (22.04 and 24.04 qualify), copy the matching `tailwatch-amd64.deb` or `tailwatch-arm64.deb` onto the server and run:
+- [Monitoring behavior](#monitoring-behavior)
+- [Events and notifications](#events-and-notifications)
+- [Dashboard and security](#dashboard-and-security)
+- [Install and configure](#install-and-configure)
+- [Configuration and stored data](#configuration-and-stored-data)
+- [Upgrades](#upgrades)
+- [Development and verification](#development-and-verification)
+- [Limitations](#limitations)
+
+## Monitoring behavior
+
+Choose the SSH implementation with `monitor.mode` in [config.example.json](config.example.json), or select it in the first-run wizard:
+
+| Mode | What Tailwatch reads |
+| --- | --- |
+| `openssh` | Successful `Accepted ...` authentication records from OpenSSH in the system journal. This covers both direct OpenSSH access and OpenSSH connections transported over Tailscale; the latter does not use a separate collector. |
+| `tailscale` | Successful Tailscale SSH login audit records. Tailwatch prefers audit records in journald, then a readable `/var/log/audit/audit.log`, and falls back to version-sensitive `tailscaled` diagnostic messages when neither audit source is available. |
+
+When Tailscale is installed and a peer can be resolved, Tailwatch enriches OpenSSH events from tailnet addresses with peer identity. The recorded source address remains the address present in the log.
+
+Allowlisted logins are still recorded and can generate notifications; trust classification does not suppress events. Trusted users, device IDs, and exact IP addresses can be managed in the dashboard. CIDR ranges are not supported.
+
+## Events and notifications
+
+Events, source-specific checkpoints, dashboard settings, and delivery state are stored in SQLite. Journal event insertion, notification delivery rows, and the journal checkpoint are committed together. The audit-file reader has its own checkpoint, independent of the journal checkpoint.
+
+Enabled notification destinations receive newly recorded events. Delivery state is persisted per destination and retried after failures. The dashboard can configure one destination for each supported provider:
+
+- **Webhook** — HTTPS endpoint; Tailwatch sends a JSON event and an idempotency key.
+- **Telegram** — bot token, chat ID, and optional topic ID.
+- **WhatsApp** — Cloud API credentials and an approved message template.
+
+Provider secrets, including webhook URLs, are encrypted in SQLite with the service's master key and are not returned by the dashboard API. `notification.provider: "stdout"` in the JSON configuration means no remote destination; service diagnostics remain in systemd logs and login events remain in SQLite and the dashboard.
+
+## Dashboard and security
+
+The dashboard offers:
+
+- **Overview** — recorded login totals, pending deliveries, delivery status, and collector health.
+- **SSH events** — searchable event history with filters for implementation, username, source IP, classification, and severity.
+- **Trust** — persistent trusted-user, device-ID, and IP lists.
+- **Notifications** — independent destination configuration, enable/disable, removal, test delivery, and delivery status.
+- **Account** — password change.
+
+The **Monitoring** page is currently a coming-soon placeholder. The Overview page and authenticated `GET /api/health` provide the available health summary.
+
+Dashboard access modes are independent of SSH monitoring:
+
+- `local` binds to `127.0.0.1` (default). Use an SSH tunnel, then open `http://localhost:8080`.
+- `tailscale` binds to the host's Tailscale IPv4 address and requires Tailscale connectivity.
+- `https` serves TLS directly on all interfaces and requires `dashboard.tls_cert` and `dashboard.tls_key` to be set in the config file before selecting this mode in setup.
+
+The dashboard requires the administrator created during setup. Passwords are stored as Argon2id hashes; sessions are stored in SQLite. Mutating API requests require CSRF validation, login attempts are throttled, and security headers are set. Session cookies use the `Secure` attribute when HTTPS mode is enabled. For local access, prefer the SSH tunnel rather than exposing the HTTP listener.
+
+Reset the dashboard password from the server with:
 
 ```sh
-sudo apt install "./tailwatch-$(dpkg --print-architecture).deb"
+sudo tailwatch admin reset-password
+```
+
+## Install and configure
+
+Tailwatch packages target Linux `amd64` and `arm64` and require systemd 249 or newer. To build a Debian package on a Linux build host with Go and `dpkg-deb` installed:
+
+```sh
+sh deploy/build-deb.sh 0.2.0 amd64 tailwatch-amd64.deb
+sh deploy/build-deb.sh 0.2.0 arm64 tailwatch-arm64.deb
+```
+
+Copy the package for the server's architecture to the server, then install and enable the unit:
+
+```sh
+sudo apt install ./tailwatch-amd64.deb
+sudo systemctl enable tailwatch
 sudo tailwatch setup
 ```
 
-The package installs and enables the service. `tailwatch setup` is the first-run wizard described below. The daemon itself runs unprivileged (`DynamicUser=yes`) with only journal-read access.
+Use `tailwatch-arm64.deb` for an ARM64 server. The package installs the service unit and example configuration; enabling the unit explicitly ensures it starts on boot. The setup wizard creates the dashboard administrator, asks which SSH implementation and dashboard access mode to use, restarts the service, and verifies that the administrator and encryption key were provisioned.
 
-## First-run setup
-
-`sudo tailwatch setup` walks through four steps and never asks for notification credentials (those are configured in the dashboard):
-
-1. **Dashboard administrator** — username and a hidden, confirmed password (min 12 chars). Stored as an Argon2id hash; there is no default account and the dashboard is not reachable until this is created.
-2. **SSH monitoring mode** — the wizard shows what it detected and you explicitly choose:
-   - **Standard OpenSSH** — `SSH client → Internet/LAN → VPS → sshd`.
-   - **OpenSSH over Tailscale** — same OpenSSH collector; Tailscale only provides the private transport. Events from Tailscale addresses are enriched via `tailscale whois`.
-   - **Tailscale SSH** — `SSH client → WireGuard → tailscaled`; Tailscale performs authentication. Uses kernel `AUDIT_USER_LOGIN` records when available, with the legacy diagnostic parser as a labelled fallback.
-3. **Dashboard network access** (independent of the SSH mode):
-   - **Local only (default)** — binds `127.0.0.1`; connect with `ssh -L 8080:127.0.0.1:8080 user@SERVER` then open `http://localhost:8080`.
-   - **Tailscale-only** — binds the VPS Tailscale interface address; requires Tailscale on both ends; authentication stays enabled.
-   - **Public HTTPS** — requires a TLS certificate/key (or a documented reverse proxy); never plain public HTTP.
-4. **Start & verify** — the wizard writes configuration plus a one-time, root-owned bootstrap credential, restarts the service, and prints the access URL/tunnel and collector health.
-
-Reset the dashboard password at any time with `sudo tailwatch admin reset-password`.
-
-## What triggers an event
-
-| Source | Evidence of success | Notes |
-| --- | --- | --- |
-| OpenSSH (Modes A & B) | `Accepted …` from `sshd`/`sshd-session`/`sshd-auth` after authentication | One collector for both modes; Tailscale addresses enriched via `whois`. A subnet router's address is reported as observed, not invented. |
-| Tailscale SSH (Mode C) | Kernel `AUDIT_USER_LOGIN` (`type=1112`, `op=login`, `res=success`) via journald, or auditd file | Preferred over the version-sensitive `tailscaled` diagnostic messages, which remain a labelled fallback. |
-
-Allowlisted logins still produce an event and a notification — trust classification never suppresses events. Failed attempts, incomplete MFA, duplicate PAM session-open messages, and ordinary TCP connections do not produce events.
-
-### Tailscale audit prerequisites
-
-Tailscale emits `AUDIT_USER_LOGIN` records for successful Tailscale SSH logins (requires a Tailscale version with `ssh/tailssh/auditd_linux.go` and `CAP_AUDIT_WRITE` on `tailscaled`). Tailwatch reads them from journald (`_TRANSPORT=audit`) when auditd forwards to the journal. Hosts where auditd consumes records into `/var/log/audit/audit.log` (mode `0640 root:adm`) are **not** read by the unprivileged daemon; granting read access would weaken audit permissions, so Tailwatch reports the source as unavailable and falls back to legacy diagnostics. Tailwatch is never given `CAP_AUDIT_WRITE`.
-
-## The dashboard
-
-A single authenticated surface (Argon2id login, secure sessions, CSRF-protected mutations, login throttling, security headers):
-
-- **Overview** — total/24h logins, critical events, pending deliveries, last error, and real collector health.
-- **SSH events** — filter by time, implementation, username, source IP, Tailscale identity, device, classification and severity; click a row for full details distinguishing observed vs resolved fields.
-- **Monitoring** — collector status and format-drift/unavailable-source diagnostics. Read-only; never changes SSH/Tailscale/ACL/firewall settings.
-- **Trust & allowlists** — manage trusted Tailscale users, device IDs and IPs (validated). Classification behavior is unchanged.
-- **Notifications** — choose stdout, webhook, Telegram or WhatsApp, enter credentials (encrypted at rest with AES-256-GCM; never returned to the browser), save, send a test, and see delivery status.
-- **Account** — change password, view version and network mode.
-
-## Configuration & data locations
-
-| File | Contents |
-| --- | --- |
-| `/etc/tailwatch/config.json` | Trust lists, lookup settings, monitor mode, dashboard binding. |
-| `/etc/tailwatch/channel.json` | Legacy channel (upgraded installs); superseded by the encrypted store once set in the dashboard. |
-| `/etc/tailwatch/bootstrap.json` | One-time root-owned admin bootstrap + master key, consumed on first start. |
-| `/var/lib/tailwatch/tailwatch.db` | SQLite: admin, sessions, settings, events, outbox, checkpoints, health. |
-| `/var/lib/tailwatch/master.key` | Encryption master key (service-owned, 0600). |
-| `/var/lib/tailwatch/journal.json` | Legacy journal checkpoint (still honoured for continuity). |
-
-## Upgrade / migration
-
-Upgrades preserve existing state. Legacy `config.json` trust lists and the journal checkpoint continue to be honoured, so monitoring does not reset and pending events are not lost. An existing channel/environment notification is imported into the encrypted store on first start (plaintext is never printed and is only superseded after the encrypted copy is stored). The old `tailwatch-setup` command remains as a wrapper around `tailwatch setup` but no longer collects notification secrets.
-
-## Build & test
-
-Go 1.21+ is required. The build stays `CGO_ENABLED=0` (pure-Go SQLite) for linux/amd64 and linux/arm64.
+For the default local dashboard, open a tunnel from your workstation:
 
 ```sh
-gofmt -w .
-go test ./...
-go vet ./...
-sh deploy/build-deb.sh '0.2.0~dev1' amd64 tailwatch-amd64.deb
+ssh -L 8080:127.0.0.1:8080 <user>@<server>
 ```
 
-Replay a journal fixture without a live source (prints four events, no remote delivery, no live checkpoint):
+Then visit `http://localhost:8080`. Replace the placeholders with your SSH account and server address; adjust the port if you changed the dashboard's configured port.
+
+The package runs Tailwatch as a dynamic, unprivileged systemd user, grants access to the system journal, and stores state under `/var/lib/tailwatch`. See [deploy/tailwatch.service](deploy/tailwatch.service) and [deploy/build-deb.sh](deploy/build-deb.sh) for the unit and package details.
+
+## Configuration and stored data
+
+The package installs `/etc/tailwatch/config.json`. [config.example.json](config.example.json) is a starter configuration showing common fields and defaults. The most relevant settings are:
+
+| Setting | Purpose |
+| --- | --- |
+| `monitor.mode` | `openssh` or `tailscale`. |
+| `trusted_users`, `trusted_device_ids`, `trusted_ips` | Initial trust lists. On first startup, these seed SQLite if no persisted trust configuration exists; SQLite values take precedence on later starts. |
+| `tailscale.binary`, `tailscale.lookup_timeout_seconds` | Tailscale command and peer-lookup timeout. |
+| `dashboard.bind`, `dashboard.port` | Dashboard interface and port. Bind can be `local`, `tailscale`, or `https`. |
+| `dashboard.tls_cert`, `dashboard.tls_key` | Certificate and key paths when using HTTPS mode. |
+
+The dashboard destinations are stored in SQLite rather than being maintained in the JSON config. Legacy single-provider settings are imported on first startup when present.
+
+| Path | Contents and behavior |
+| --- | --- |
+| `/etc/tailwatch/config.json` | Runtime configuration and initial trust lists. |
+| `/etc/tailwatch/channel.json`, `/etc/tailwatch/environment` | Legacy notification configuration sources used for compatibility and migration. |
+| `/etc/tailwatch/bootstrap.json` | Setup bootstrap credential, copied to the service as a systemd credential. After setup verifies provisioning, it truncates this file; the package leaves an empty, permission-restricted placeholder. |
+| `/var/lib/tailwatch/tailwatch.db` | SQLite database containing the administrator, sessions, settings, events, notification state, health, and source-specific checkpoints. |
+| `/var/lib/tailwatch/master.key` | Service-owned encryption key, mode `0600`. Back it up securely with the database; encrypted notification credentials cannot be recovered without it. |
+| `/var/lib/tailwatch/journal.json` | Legacy JSON journal state used only for migration when an authoritative SQLite journal checkpoint is absent or contains an older raw cursor. Live journal state is stored in SQLite; stale JSON does not override a current SQLite checkpoint. |
+| `/var/lib/tailwatch/journal.json.lock` | Lock used to prevent multiple journal collectors from running against the same state path. |
+
+The systemd unit uses `StateDirectory=tailwatch` with restrictive permissions. Package removal does not delete `/var/lib/tailwatch`; back up the database and master key before making changes to that directory.
+
+## Upgrades
+
+SQLite migrations preserve existing data and keep journal and audit-file checkpoints separate. Existing JSON trust lists seed SQLite only when no persisted trust configuration is available. Once present, persisted trust settings are authoritative.
+
+The legacy journal JSON file is not written during live SQLite-backed collection. It remains available for one-time migration, including pending events, and should not be deleted during an upgrade until startup succeeds. If an installation has an older raw journal cursor in SQLite, migration requires a valid legacy JSON state file to recover its timestamp, cursor, and duplicate-session history; Tailwatch fails startup rather than silently resetting the monitoring position when that state is unavailable or invalid.
+
+Legacy single-provider notification settings are migrated into the destination store on startup. The old `tailwatch-setup` command remains as a wrapper around `tailwatch setup`.
+
+## Development and verification
+
+Go 1.21 or newer is required. SQLite uses a pure-Go driver, so Linux builds do not require CGO:
+
+```sh
+go test ./... -count=1
+go vet ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+```
+
+Replay the included journal fixture without a live source, remote delivery, or live checkpoint:
 
 ```sh
 go run ./cmd/tailwatch -config config.example.json -replay testdata/journal.jsonl
 ```
 
-## Troubleshooting
+`-check` validates the JSON configuration and local notification credential format; it does not send a provider test message. The Linux and Windows test/build workflow is in [.github/workflows/audit-reader.yml](.github/workflows/audit-reader.yml). The application and embedded dashboard are in [cmd/tailwatch](cmd/tailwatch), [internal/app](internal/app), and [internal/dashboard](internal/dashboard).
 
-`sudo journalctl -u tailwatch -n 50 -o cat` shows events and delivery errors. The dashboard Monitoring page reports: journal readability, OpenSSH source, Tailscale install/SSH state, audit availability and routing, identity resolver, last event, and format-drift warnings. A collector is never marked healthy merely because the process is running.
+## Operations and limitations
 
-## Limitations
+Follow service logs with:
 
-- Monitors successful authentication only; failed attempts and Netstack instrumentation are future work.
-- Tailscale SSH prefers kernel audit; where audit routing is unreadable the legacy diagnostic parser is used and labelled as such.
-- The dashboard is unprivileged and never modifies SSH, Tailscale, ACLs or firewall rules.
+```sh
+sudo journalctl -u tailwatch -f
+```
+
+The dashboard's Monitoring page is not yet implemented. Also, `monitor.event_retention_days` is accepted and validated, but automatic event pruning is not currently wired into the running application; do not rely on that setting to remove old events.
+
+Tailwatch only reports successful authentication events available in its selected log source. Tailscale SSH's legacy diagnostic fallback is version-sensitive, and event completeness depends on the host making the relevant journal or audit source readable to the service. Tailwatch does not change SSH, Tailscale, ACL, or firewall configuration.
