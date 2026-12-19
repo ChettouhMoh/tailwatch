@@ -64,28 +64,85 @@ func (w *whatsApp) Send(ctx context.Context, e events.Event) error {
 
 func whatsappParameters(event events.Event, format string) []map[string]string {
 	if format == "" || format == "single_message" {
-		return []map[string]string{{"type": "text", "text": message(event)}}
+		return []map[string]string{{"type": "text", "text": whatsappMessage(event)}}
 	}
-	sourceIP := "Unknown address"
-	if event.SourceIP.IsValid() {
-		sourceIP = event.SourceIP.String()
-	}
+	d := details(event)
 	values := []string{
-		fieldOr(event.Server, "Unknown server"),
-		fieldOr(event.SSHUsername, "Unknown account"),
-		sourceIP,
-		accessMethod(event),
-		fieldOr(string(event.TrustClassification), "UNKNOWN") + " · " + fieldOr(string(event.Severity), "UNKNOWN"),
+		fieldOr(d.server, "Unknown server"),
+		fieldOr(d.username, "Unknown account"),
+		fieldOr(d.sourceIP, "Unknown address"),
+		d.accessMethod,
+		fieldOr(d.classification, "UNKNOWN") + " · " + fieldOr(d.severity, "UNKNOWN"),
 		"Unknown time",
 	}
-	if !event.Timestamp.IsZero() {
-		values[5] = event.Timestamp.UTC().Format("2006-01-02 15:04:05 UTC")
+	if d.timestamp != "" {
+		values[5] = d.timestamp
 	}
 	parameters := make([]map[string]string, 0, len(values))
 	for _, value := range values {
 		parameters = append(parameters, map[string]string{"type": "text", "text": value})
 	}
 	return parameters
+}
+
+func whatsappMessage(event events.Event) string {
+	d := details(event)
+	lines := []string{"🔐 SSH LOGIN DETECTED"}
+	classificationParts := make([]string, 0, 2)
+	if d.classification != "" {
+		classificationParts = append(classificationParts, d.classification)
+	}
+	if d.severity != "" {
+		classificationParts = append(classificationParts, d.severity)
+	}
+	classification := strings.Join(classificationParts, " · ")
+	if classification != "" {
+		lines = append(lines, "", "CLASSIFICATION", classification)
+	}
+	account := make([]string, 0, 2)
+	if d.username != "" {
+		account = append(account, "Username: "+d.username)
+	}
+	if d.server != "" {
+		account = append(account, "Server: "+d.server)
+	}
+	if len(account) > 0 {
+		lines = append(lines, "", "ACCOUNT")
+		lines = append(lines, account...)
+	}
+	connection := make([]string, 0, 3)
+	if d.sourceIP != "" {
+		connection = append(connection, "Source IP: "+d.sourceIP)
+	}
+	if d.accessMethod != "Unknown access method" {
+		connection = append(connection, "Access method: "+d.accessMethod)
+	}
+	if d.authMethod != "" {
+		connection = append(connection, "Authentication: "+d.authMethod)
+	}
+	if len(connection) > 0 {
+		lines = append(lines, "", "CONNECTION")
+		lines = append(lines, connection...)
+	}
+	if d.timestamp != "" {
+		lines = append(lines, "", "TIME", d.timestamp)
+	}
+	tailscale := make([]string, 0, 3)
+	if d.tailscaleUser != "" {
+		tailscale = append(tailscale, "Tailscale identity: "+d.tailscaleUser)
+	}
+	if d.deviceHostname != "" {
+		tailscale = append(tailscale, "Device: "+d.deviceHostname)
+	}
+	if d.peerLogin != "" {
+		tailscale = append(tailscale, "Peer owner: "+d.peerLogin)
+	}
+	if len(tailscale) > 0 {
+		lines = append(lines, "", "TAILSCALE")
+		lines = append(lines, tailscale...)
+	}
+	lines = append(lines, "", "TAILWATCH")
+	return strings.Join(lines, "\n")
 }
 
 func accessMethod(event events.Event) string {

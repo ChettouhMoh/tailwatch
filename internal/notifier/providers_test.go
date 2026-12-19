@@ -35,12 +35,13 @@ func TestMessagingProviders(t *testing.T) {
 		payload                 map[string]any
 	}{
 		{telegramConfig, "https://api.telegram.org/bot123:local_test/sendMessage", "", "{\"ok\":true}", map[string]any{
-			"chat_id": "-123", "text": message(event), "link_preview_options": map[string]any{"is_disabled": true},
+			"chat_id": "-123", "text": telegramMessage(event), "parse_mode": "HTML",
+			"link_preview_options": map[string]any{"is_disabled": true},
 		}},
 		{waConfig, "https://graph.facebook.com/v23.0/1234/messages", "Bearer test-token", `{"messages":[{"id":"wamid.test"}]}`, map[string]any{
 			"messaging_product": "whatsapp", "type": "template", "to": "15550100000", "template": map[string]any{
 				"name": "vps_login", "language": map[string]any{"code": "en_US"}, "components": []any{map[string]any{
-					"type": "body", "parameters": []any{map[string]any{"type": "text", "text": message(event)}},
+					"type": "body", "parameters": []any{map[string]any{"type": "text", "text": whatsappMessage(event)}},
 				}},
 			},
 		}},
@@ -84,6 +85,61 @@ func TestMessagingProviders(t *testing.T) {
 				t.Fatalf("rate limit error: %v", err)
 			}
 		})
+	}
+}
+
+func TestTelegramMessageFormattingEscapingAndBounds(t *testing.T) {
+	event := events.Event{
+		Session: events.Session{
+			Timestamp: time.Date(2026, 12, 19, 16, 57, 0, 0, time.FixedZone("local", 3600)),
+			Server:    "<edge&prod>", SSHServer: events.OpenSSH, SSHUsername: "haydar16",
+			SourceIP: netip.MustParseAddr("10.124.80.68"), AuthMethod: "publickey",
+			TailscaleUserIdentity: "ops@example.com",
+		},
+		Decision:       events.Decision{TrustClassification: events.Trusted, Severity: events.SeverityNormal},
+		DeviceHostname: "laptop",
+		PeerLogin:      "ops@example.com",
+	}
+	got := telegramMessage(event)
+	for _, want := range []string{
+		"🔐 <b>SSH LOGIN DETECTED</b>",
+		"<b>CLASSIFICATION</b>\n<code>TRUSTED · NORMAL</code>",
+		"Username: <code>haydar16</code>",
+		"Server: <code>&lt;edge&amp;prod&gt;</code>",
+		"Source IP: <code>10.124.80.68</code>",
+		"Access method: <code>OpenSSH</code>",
+		"Authentication: <code>publickey</code>",
+		"<code>2026-12-19 15:57:00 UTC</code>",
+		"Tailscale identity: <code>ops@example.com</code>",
+		"Device: <code>laptop</code>",
+		"Peer owner: <code>ops@example.com</code>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Telegram message missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "<edge&prod>") || len([]rune(got)) > 4096 {
+		t.Fatalf("Telegram message is unsafe or too long (%d runes)", len([]rune(got)))
+	}
+
+	optional := telegramMessage(events.Event{Session: events.Session{SSHServer: events.TailscaleSSH}})
+	for _, absent := range []string{"Username:", "Server:", "Source IP:", "Authentication:", "Tailscale identity:", "Device:", "Peer owner:", "Unknown"} {
+		if strings.Contains(optional, absent) {
+			t.Errorf("Telegram message included absent optional field %q: %s", absent, optional)
+		}
+	}
+	if !strings.Contains(optional, "Access method: <code>Tailscale SSH</code>") {
+		t.Fatalf("Tailscale SSH access method missing: %s", optional)
+	}
+
+	long := events.Event{Session: events.Session{
+		SSHServer:   events.OpenSSH,
+		Server:      strings.Repeat("<&", 96),
+		SSHUsername: strings.Repeat("x", 96),
+		AuthMethod:  strings.Repeat("y", 96),
+	}}
+	if size := len([]rune(telegramMessage(long))); size > 4096 {
+		t.Fatalf("long Telegram message has %d runes; maximum is 4096", size)
 	}
 }
 
@@ -175,7 +231,7 @@ func TestWhatsAppSingleAndLegacyMessageFormats(t *testing.T) {
 					t.Fatalf("single-message parameters=%+v", payload.Template.Components)
 				}
 				parameter := payload.Template.Components[0].Parameters[0]
-				if parameter.Type != "text" || parameter.Text != message(event) {
+				if parameter.Type != "text" || parameter.Text != whatsappMessage(event) {
 					t.Fatalf("single-message parameter=%+v", parameter)
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"messages":[{"id":"wamid.test"}]}`)), Header: make(http.Header)}, nil
@@ -184,6 +240,43 @@ func TestWhatsAppSingleAndLegacyMessageFormats(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestWhatsAppSingleMessageFormattingAndOptionalFields(t *testing.T) {
+	event := events.Event{
+		Session: events.Session{
+			Timestamp: time.Date(2026, 12, 19, 16, 57, 0, 0, time.UTC),
+			Server:    "edge", SSHServer: events.TailscaleSSH, SSHUsername: "deploy",
+			SourceIP: netip.MustParseAddr("192.0.2.9"), AuthMethod: "password",
+			TailscaleUserIdentity: "ops@example.com",
+		},
+		Decision:       events.Decision{TrustClassification: events.External, Severity: events.SeverityCritical},
+		DeviceHostname: "laptop",
+		PeerLogin:      "peer@example.com",
+	}
+	got := whatsappMessage(event)
+	for _, want := range []string{
+		"🔐 SSH LOGIN DETECTED",
+		"CLASSIFICATION\nEXTERNAL · CRITICAL",
+		"ACCOUNT\nUsername: deploy\nServer: edge",
+		"CONNECTION\nSource IP: 192.0.2.9\nAccess method: Tailscale SSH\nAuthentication: password",
+		"TIME\n2026-12-19 16:57:00 UTC",
+		"TAILSCALE\nTailscale identity: ops@example.com\nDevice: laptop\nPeer owner: peer@example.com",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("WhatsApp message missing %q:\n%s", want, got)
+		}
+	}
+
+	optional := whatsappMessage(events.Event{})
+	for _, absent := range []string{"Username:", "Server:", "Source IP:", "Access method:", "Authentication:", "Tailscale identity:", "Device:", "Peer owner:", "Unknown"} {
+		if strings.Contains(optional, absent) {
+			t.Errorf("WhatsApp message included absent optional field %q: %s", absent, optional)
+		}
+	}
+	if strings.Contains(optional, "\n\n\n") {
+		t.Fatalf("WhatsApp message contains excessive blank lines: %q", optional)
 	}
 }
 

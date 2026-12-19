@@ -46,6 +46,44 @@ func message(e events.Event) string {
 	return strings.Join(parts, " · ")
 }
 
+type loginDetails struct {
+	server         string
+	username       string
+	accessMethod   string
+	authMethod     string
+	sourceIP       string
+	classification string
+	severity       string
+	timestamp      string
+	tailscaleUser  string
+	deviceHostname string
+	peerLogin      string
+}
+
+func details(e events.Event) loginDetails {
+	var timestamp string
+	if !e.Timestamp.IsZero() {
+		timestamp = e.Timestamp.UTC().Format("2006-01-02 15:04:05 UTC")
+	}
+	sourceIP := ""
+	if e.SourceIP.IsValid() {
+		sourceIP = e.SourceIP.String()
+	}
+	return loginDetails{
+		server:         field(e.Server),
+		username:       field(e.SSHUsername),
+		accessMethod:   accessMethod(e),
+		authMethod:     field(e.AuthMethod),
+		sourceIP:       sourceIP,
+		classification: field(string(e.TrustClassification)),
+		severity:       field(string(e.Severity)),
+		timestamp:      timestamp,
+		tailscaleUser:  field(e.TailscaleUserIdentity),
+		deviceHostname: field(e.DeviceHostname),
+		peerLogin:      field(e.PeerLogin),
+	}
+}
+
 // Keep externally supplied fields on one line in plain-text alerts, including
 // WhatsApp template parameters. The structured event retains the original values.
 func field(value string) string {
