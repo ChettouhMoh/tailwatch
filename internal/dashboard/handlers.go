@@ -161,7 +161,11 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	pending, _ := store.PendingCount(r.Context(), s.db)
 	lastErr, hasErr, _ := store.LastDeliveryError(r.Context(), s.db)
-	stats, _ := store.ComputeStats(r.Context(), s.db)
+	stats, err := store.ComputeStats(r.Context(), s.db)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "health unavailable")
+		return
+	}
 	resp := map[string]any{
 		"stored":       ok,
 		"pending":      pending,
@@ -172,7 +176,13 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 		resp["last_error"] = lastErr
 	}
 	if ok {
-		resp["health"] = jsonRaw(raw)
+		health := jsonRaw(raw)
+		if fields, valid := health.(map[string]any); valid {
+			fields["events_24h"] = stats.Last24h
+			fields["last_event_at"] = stats.LastEvent
+			health = fields
+		}
+		resp["health"] = health
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

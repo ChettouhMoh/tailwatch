@@ -13,34 +13,104 @@
     <main class="main-content">
       <header class="page-header">
         <div>
-          <p class="eyebrow">Coming soon</p>
+          <p class="eyebrow">Operations</p>
           <h1>Monitoring</h1>
-          <p class="page-description">Advanced monitoring is under development.</p>
+          <p class="page-description">Collector state, source availability, and recorded SSH activity.</p>
+        </div>
+        <div class="header-actions monitoring-actions">
+          <span class="field__hint" id="monitoring_refreshed">Dashboard not refreshed yet</span>
+          <button type="button" class="button button--secondary" id="monitoring_refresh">Refresh</button>
         </div>
       </header>
-      <section class="panel monitoring-preview" aria-labelledby="monitoring-preview-title">
-        <div class="monitoring-preview__art" aria-hidden="true">
-          <svg viewBox="0 0 160 120" role="presentation">
-            <path d="M22 84h116M34 68l24-24 19 16 28-34 22 17" />
-            <circle cx="58" cy="44" r="5" />
-            <circle cx="77" cy="60" r="5" />
-            <circle cx="105" cy="26" r="5" />
-            <rect x="48" y="92" width="64" height="8" rx="4" />
-          </svg>
+
+      <div id="monitoring_refresh_error" class="monitoring-alert monitoring-alert--error" role="alert" hidden></div>
+
+      <section class="metrics-grid monitoring-metrics" aria-label="Monitoring activity">
+        <article class="metric-card">
+          <div class="metric-card__label"><span class="metric-icon metric-icon--accent"></span>Total events</div>
+          <strong class="metric-card__value" id="monitoring_total">—</strong>
+          <span class="metric-card__caption" id="monitoring_total_caption">Recorded successful logins</span>
+        </article>
+        <article class="metric-card">
+          <div class="metric-card__label"><span class="metric-icon metric-icon--info"></span>Events in 24 hours</div>
+          <strong class="metric-card__value" id="monitoring_24h">—</strong>
+          <span class="metric-card__caption">Recorded in the last 24 hours</span>
+        </article>
+        <article class="metric-card">
+          <div class="metric-card__label"><span class="metric-icon metric-icon--success"></span>Pending deliveries</div>
+          <strong class="metric-card__value" id="monitoring_pending">—</strong>
+          <span class="metric-card__caption" id="monitoring_pending_caption">Notification queue</span>
+        </article>
+      </section>
+
+      <section class="panel">
+        <div class="panel__header">
+          <div>
+            <p class="eyebrow">Collector</p>
+            <h2>Collection status</h2>
+          </div>
+          <span class="status-pill status-pill--neutral" id="monitoring_collector_status">Loading</span>
         </div>
-        <div class="monitoring-preview__content">
-          <span class="status-pill status-pill--info">Under development</span>
-          <h2 id="monitoring-preview-title">A clearer view of your SSH activity</h2>
-          <p class="muted">Collector diagnostics and performance insights are on the way. Overview health remains available in the meantime.</p>
-          <ul class="monitoring-preview__features">
-            <li>SSH service and source diagnostics</li>
-            <li>Event and detection statistics</li>
-            <li>Future monitoring configuration visibility</li>
-          </ul>
+        <div class="monitoring-collector">
+          <div>
+            <span class="monitoring-label">Selected collector</span>
+            <strong id="monitoring_selected_collector">Loading health record…</strong>
+          </div>
+          <div>
+            <span class="monitoring-label">Monitoring mode</span>
+            <strong id="monitoring_mode">—</strong>
+          </div>
+          <div>
+            <span class="monitoring-label">Last recorded event</span>
+            <strong id="monitoring_last_event">—</strong>
+          </div>
+          <div>
+            <span class="monitoring-label">Health record updated</span>
+            <strong id="monitoring_health_updated">—</strong>
+          </div>
         </div>
       </section>
+
+      <section class="panel">
+        <div class="panel__header">
+          <div>
+            <p class="eyebrow">Sources</p>
+            <h2>Availability and prerequisites</h2>
+          </div>
+        </div>
+        <div id="monitoring_sources" class="monitoring-source-grid">
+          <div class="loading-state"><span class="spinner"></span>Loading source status…</div>
+        </div>
+      </section>
+
+      <section class="monitoring-detail-grid">
+        <section class="panel">
+          <div class="panel__header">
+            <div>
+              <p class="eyebrow">Diagnostics</p>
+              <h2>Collector information</h2>
+            </div>
+          </div>
+          <div id="monitoring_diagnostics" class="monitoring-diagnostics">
+            <div class="loading-state"><span class="spinner"></span>Loading diagnostics…</div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel__header">
+            <div>
+              <p class="eyebrow">Delivery</p>
+              <h2>Notification status</h2>
+            </div>
+          </div>
+          <div id="monitoring_delivery" class="monitoring-diagnostics">
+            <div class="loading-state"><span class="spinner"></span>Loading delivery status…</div>
+          </div>
+        </section>
+      </section>
+      <p class="monitoring-footnote">Refresh loads the latest persisted health record; it does not run new system probes.</p>
     </main>
   </div>
   <div class="toast-region" id="toast_region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
 </body>
 </html>

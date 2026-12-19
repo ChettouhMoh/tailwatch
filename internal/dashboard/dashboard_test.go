@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/crypto"
@@ -103,6 +104,49 @@ func TestDashboardRequiresAuth(t *testing.T) {
 	resp2, _ := client.Get(srv.URL + "/api/events")
 	if resp2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", resp2.StatusCode)
+	}
+}
+
+func TestHealthAPIAttachesCurrentEventActivity(t *testing.T) {
+	s, db := newServer(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-48 * time.Hour)
+	recent := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	for _, event := range []store.Event{
+		{ID: "old-health-event", TS: old},
+		{ID: "recent-health-event", TS: recent},
+	} {
+		if _, err := store.Append(ctx, db, store.AppendTx{Event: event}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.PutHealth(ctx, db, `{"mode":"openssh","events_24h":99,"last_event_at":"2030-01-01T00:00:00Z"}`); err != nil {
+		t.Fatal(err)
+	}
+	client := login(t, s, "admin", "correct horse battery")
+	resp, err := client.Get(client.Jar.(*cookieJar).base + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d", resp.StatusCode)
+	}
+	var result struct {
+		Total  int `json:"total_events"`
+		Health struct {
+			Events24  int        `json:"events_24h"`
+			LastEvent *time.Time `json:"last_event_at"`
+		} `json:"health"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Total != 2 || result.Health.Events24 != 1 {
+		t.Fatalf("health activity total=%d 24h=%d", result.Total, result.Health.Events24)
+	}
+	if result.Health.LastEvent == nil || !result.Health.LastEvent.Equal(recent) {
+		t.Fatalf("health last event=%v, want %s", result.Health.LastEvent, recent)
 	}
 }
 
@@ -440,6 +484,24 @@ func TestDashboardTemplatesAndRoutesUseExternalScripts(t *testing.T) {
 			}
 		}
 	}
+	monitoringHTML, err := assets.ReadFile("templates/monitoring.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, elementID := range []string{
+		"monitoring_refresh", "monitoring_collector_status", "monitoring_total",
+		"monitoring_24h", "monitoring_pending", "monitoring_sources",
+		"monitoring_diagnostics", "monitoring_delivery", "monitoring_health_updated",
+		"monitoring_refreshed",
+	} {
+		if !strings.Contains(string(monitoringHTML), `id="`+elementID+`"`) {
+			t.Errorf("Monitoring template is missing %q", elementID)
+		}
+	}
+	if strings.Contains(strings.ToLower(string(monitoringHTML)), "coming soon") ||
+		strings.Contains(strings.ToLower(string(monitoringHTML)), "under development") {
+		t.Fatal("Monitoring template still contains development placeholder content")
+	}
 	appJS, err := assets.ReadFile("static/app.js")
 	if err != nil {
 		t.Fatal(err)
@@ -448,14 +510,20 @@ func TestDashboardTemplatesAndRoutesUseExternalScripts(t *testing.T) {
 		t.Fatalf("generated dashboard HTML includes inline handler %q", match)
 	}
 	for _, route := range []string{
-		"p==='/overview'", "p==='/events'", "p==='/trust'",
+		"p==='/overview'", "p==='/events'", "p==='/monitoring'", "p==='/trust'",
 		"p==='/notifications'",
 	} {
 		if !strings.Contains(string(appJS), route) {
 			t.Errorf("app.js does not initialize route %s", route)
 		}
-		if strings.Contains(string(appJS), "p==='/monitoring'") {
-			t.Error("Monitoring should not initialize overview health polling")
+	}
+	for _, monitoringBehavior := range []string{
+		"async function loadMonitoring()", "api('/api/health')",
+		"collector_runtime_state", "events_24h", "last_collector_error",
+		"Refresh failed; showing the last successfully loaded data",
+	} {
+		if !strings.Contains(string(appJS), monitoringBehavior) {
+			t.Errorf("app.js is missing Monitoring behavior %q", monitoringBehavior)
 		}
 	}
 	for _, binding := range []string{

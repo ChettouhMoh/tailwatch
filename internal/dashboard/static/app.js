@@ -158,6 +158,180 @@ function healthRow(label,value,mono){
   return '<tr><th>'+esc(label)+'</th><td'+(mono?' class="mono"':'')+'>'+value+'</td></tr>';
 }
 
+let monitoringHasData=false;
+
+async function loadMonitoring(){
+  const button=document.getElementById('monitoring_refresh');
+  const error=document.getElementById('monitoring_refresh_error');
+  if(button)button.disabled=true;
+  if(button)button.textContent='Refreshing…';
+  try{
+    const data=await api('/api/health');
+    renderMonitoring(data);
+    monitoringHasData=true;
+    if(error){error.hidden=true;error.textContent=''}
+    const refreshed=document.getElementById('monitoring_refreshed');
+    if(refreshed)refreshed.textContent='Dashboard refreshed '+fmt(new Date().toISOString());
+  }catch(e){
+    if(monitoringHasData){
+      if(error){
+        error.textContent='Refresh failed; showing the last successfully loaded data. '+e.message;
+        error.hidden=false;
+      }
+    }else{
+      setMonitoringStatus('Unavailable','status-pill--error');
+      setMonitoringText('monitoring_selected_collector','Health data could not be loaded.');
+      setMonitoringText('monitoring_mode','—');
+      setMonitoringText('monitoring_sources','');
+      setMonitoringText('monitoring_diagnostics','Health API unavailable: '+e.message);
+      setMonitoringText('monitoring_delivery','Delivery status unavailable.');
+      const sourceBox=document.getElementById('monitoring_sources');
+      if(sourceBox)sourceBox.innerHTML='<div class="monitoring-empty bad">Health information is unavailable. Try refreshing.</div>';
+      const diagnostics=document.getElementById('monitoring_diagnostics');
+      if(diagnostics)diagnostics.innerHTML=monitoringNotice('error','Health API unavailable',e.message);
+      const delivery=document.getElementById('monitoring_delivery');
+      if(delivery)delivery.innerHTML='<p class="monitoring-empty muted">Delivery status is unavailable until the health API responds.</p>';
+      if(error){error.hidden=true;error.textContent=''}
+    }
+  }finally{
+    if(button){button.disabled=false;button.textContent='Refresh'}
+  }
+}
+
+function renderMonitoring(data){
+  const health=data&&data.health&&typeof data.health==='object'?data.health:null;
+  const total=data&&data.total_events;
+  const pending=data&&data.pending;
+  setMonitoringText('monitoring_total',total==null?'—':String(total));
+  setMonitoringText('monitoring_total_caption',Number(total)===0?'No recorded logins':'Recorded successful logins');
+  setMonitoringText('monitoring_pending',pending==null?'—':String(pending));
+  setMonitoringText('monitoring_pending_caption',Number(pending)===0?'No pending deliveries':'Awaiting notification delivery');
+  setMonitoringText('monitoring_24h',health&&health.events_24h!=null?String(health.events_24h):'—');
+  setMonitoringText('monitoring_last_event',health&&health.last_event_at?fmt(health.last_event_at):'—');
+  setMonitoringText('monitoring_health_updated',health&&health.updated_at?fmt(health.updated_at):'—');
+  renderMonitoringDelivery(data);
+  if(!health){
+    setMonitoringStatus('Unknown','status-pill--neutral');
+    setMonitoringText('monitoring_selected_collector','No collector health record stored yet.');
+    setMonitoringText('monitoring_mode','—');
+    const sources=document.getElementById('monitoring_sources');
+    if(sources)sources.innerHTML='<p class="monitoring-empty muted">No source information has been stored yet.</p>';
+    const diagnostics=document.getElementById('monitoring_diagnostics');
+    if(diagnostics)diagnostics.innerHTML=monitoringNotice('info','No health record','Collector health will appear after the service records its first status update.');
+    return;
+  }
+  const status=monitoringCollectorStatus(health);
+  setMonitoringStatus(status.label,status.className);
+  setMonitoringText('monitoring_selected_collector',health.selected_collector||'Not reported');
+  setMonitoringText('monitoring_mode',health.mode||'Not reported');
+  const sources=document.getElementById('monitoring_sources');
+  if(sources)sources.innerHTML=monitoringSourceRows(health);
+  const diagnostics=document.getElementById('monitoring_diagnostics');
+  if(diagnostics)diagnostics.innerHTML=monitoringDiagnostics(health);
+}
+
+function monitoringCollectorStatus(health){
+  const startup=health.collector_startup;
+  const runtime=health.collector_runtime_state;
+  if(runtime==='error'||startup==='failed'||health.last_collector_error||health.format_drift){
+    return {label:'Attention required',className:'status-pill--error'};
+  }
+  if(runtime==='stopped')return {label:'Stopped',className:'status-pill--warning'};
+  if(runtime==='starting'||startup==='starting')return {label:'Starting',className:'status-pill--warning'};
+  if(runtime==='running'&&startup==='success'&&health.selected_collector){
+    return {label:'Operational',className:'status-pill--success'};
+  }
+  return {label:'Unknown',className:'status-pill--neutral'};
+}
+
+function monitoringSourceRows(h){
+  const tailscaleMode=h.mode==='tailscale';
+  const auditSource=h.audit_source||'';
+  const journalNeeded=!tailscaleMode||auditSource==='journal'||auditSource==='legacy';
+  const opensshNeeded=!tailscaleMode;
+  const tailscaleNeeded=tailscaleMode;
+  const auditLabel={journal:'Journald audit',file:'Audit file',legacy:'Legacy diagnostics'}[auditSource]||'Not reported';
+  const subSource={audit:'Audit records',legacy:'Legacy diagnostics'}[h.tailscale_source]||h.tailscale_source||'Not reported';
+  return [
+    monitoringBooleanSource('System journal',h.journal_readable,journalNeeded,
+      h.journal_error||(!journalNeeded?'Not required by the selected collector.':''),!journalNeeded),
+    monitoringBooleanSource('OpenSSH source',h.openssh_source,opensshNeeded,
+      opensshNeeded?'Required for OpenSSH monitoring.':'Not required in Tailscale SSH mode.',!opensshNeeded),
+    monitoringBooleanSource('Tailscale installed',h.tailscale_installed,tailscaleNeeded,
+      tailscaleNeeded?'Required for Tailscale SSH monitoring.':'Optional for OpenSSH monitoring.',!tailscaleNeeded),
+    monitoringBooleanSource('Tailscale SSH enabled',h.tailscale_ssh,tailscaleNeeded,
+      tailscaleNeeded?'Tailscale SSH capability detected on this host.':'Not required in OpenSSH mode.',!tailscaleNeeded),
+    monitoringBooleanSource('Audit source available',h.audit_available,tailscaleNeeded,
+      h.audit_detail||(!tailscaleNeeded?'Only used for Tailscale SSH monitoring.':''),!tailscaleNeeded),
+    monitoringSourceCard('Selected audit source',tailscaleNeeded?auditLabel:'Not required',
+      tailscaleNeeded?'Tailscale SSH audit collection source.':'The selected mode does not use a Tailscale audit source.',
+      tailscaleNeeded&&auditSource==='legacy'?'status-pill--warning':'status-pill--neutral'),
+    monitoringSourceCard('Tailscale sub-source',tailscaleNeeded?subSource:'Not required',
+      tailscaleNeeded?'Audit records are preferred; legacy diagnostics are a fallback.':'Not used by the selected mode.',
+      tailscaleNeeded&&h.tailscale_source==='legacy'?'status-pill--warning':'status-pill--neutral'),
+    monitoringBooleanSource('Identity resolver',h.identity_resolver,false,
+      'Optional for peer enrichment.',true)
+  ].join('');
+}
+
+function monitoringBooleanSource(label,value,required,detail,optional){
+  if(!required&&!optional)return monitoringSourceCard(label,'Not required',detail||'Not needed by the selected monitoring mode.','status-pill--neutral');
+  if(typeof value!=='boolean')return monitoringSourceCard(label,'Not reported',detail||'This field is absent from the stored health record.','status-pill--neutral');
+  const available=value;
+  const className=available?'status-pill--success':(required?(label==='Tailscale installed'?'status-pill--error':'status-pill--warning'):'status-pill--neutral');
+  return monitoringSourceCard(label,available?'Available':'Unavailable',detail||'',className);
+}
+
+function monitoringSourceCard(label,status,detail,className){
+  return '<article class="monitoring-source">'+
+    '<div class="monitoring-source__header"><h3>'+esc(label)+'</h3><span class="status-pill '+className+'">'+esc(status)+'</span></div>'+
+    (detail?'<p>'+esc(detail)+'</p>':'')+
+    '</article>';
+}
+
+function monitoringDiagnostics(h){
+  const rows=[];
+  if(h.collector_startup)rows.push(monitoringNotice('info','Startup state',h.collector_startup));
+  if(h.collector_runtime_state)rows.push(monitoringNotice('info','Runtime state',h.collector_runtime_state));
+  if(h.last_collector_error)rows.push(monitoringNotice('error','Last collector error',h.last_collector_error));
+  if(h.journal_error)rows.push(monitoringNotice('warning','Journal access',h.journal_error));
+  if(h.audit_detail)rows.push(monitoringNotice(h.audit_available?'info':'warning','Audit detail',h.audit_detail));
+  if(h.format_drift)rows.push(monitoringNotice('warning','Possible format drift','The collector detected log-format changes that may affect event parsing.'));
+  (Array.isArray(h.notes)?h.notes:[]).forEach(note=>rows.push(monitoringNotice('warning','Collector note',note)));
+  return rows.length?rows.join(''):'<p class="monitoring-empty muted">No collector diagnostics are currently reported.</p>';
+}
+
+function renderMonitoringDelivery(data){
+  const root=document.getElementById('monitoring_delivery');
+  if(!root)return;
+  const pending=data&&data.pending;
+  const lastError=data&&data.last_error;
+  const pendingCount=Number(pending);
+  const deliveryText=pending==null?'Pending delivery count not reported.':
+    (pendingCount===0?'No notification deliveries are pending.':
+      String(pending)+' notification deliver'+(pendingCount===1?'y is':'ies are')+' pending.');
+  let html='<p class="monitoring-empty">'+
+    esc(deliveryText)+
+    '</p>';
+  if(lastError)html+=monitoringNotice('error','Last delivery error',lastError);
+  root.innerHTML=html;
+}
+
+function monitoringNotice(kind,title,message){
+  return '<article class="monitoring-notice monitoring-notice--'+esc(kind)+'">'+
+    '<strong>'+esc(title)+'</strong><p>'+esc(message)+'</p></article>';
+}
+
+function setMonitoringStatus(label,className){
+  const status=document.getElementById('monitoring_collector_status');
+  if(status){status.textContent=label;status.className='status-pill '+className}
+}
+
+function setMonitoringText(id,value){
+  const element=document.getElementById(id);
+  if(element)element.textContent=value;
+}
+
 async function loadTrust(){
   try{
     const t=await api('/api/trust');
@@ -544,6 +718,11 @@ document.addEventListener('DOMContentLoaded',()=>{
   const p=location.pathname;
   if(p==='/overview')loadOverview();
   if(p==='/events')loadEvents();
+  if(p==='/monitoring'){
+    loadMonitoring();
+    const refresh=document.getElementById('monitoring_refresh');
+    if(refresh)refresh.addEventListener('click',loadMonitoring);
+  }
   if(p==='/trust')loadTrust();
   if(p==='/notifications'){
     loadNotifications();
