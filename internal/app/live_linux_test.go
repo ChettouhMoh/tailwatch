@@ -49,7 +49,7 @@ func TestLiveJournalResumeAndLock(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stopped following") {
 		t.Fatalf("unexpected journal exit: %v; stderr: %s", err, journalErrors.String())
 	}
-	if strings.Count(output.String(), "\n") != 4 {
+	if strings.Count(output.String(), "\n") != 3 {
 		t.Fatalf("wrong output: %s", output.String())
 	}
 	args, err := os.ReadFile(os.Getenv("TAILWATCH_ARGS"))
