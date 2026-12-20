@@ -280,6 +280,68 @@ func TestWhatsAppSingleMessageFormattingAndOptionalFields(t *testing.T) {
 	}
 }
 
+func TestUntrustedTailscaleSpecialNotifications(t *testing.T) {
+	event := events.Event{
+		Session: events.Session{
+			Timestamp: time.Date(2026, 12, 20, 20, 16, 0, 0, time.FixedZone("local", 3600)),
+			Server:    "<edge&prod>", SSHServer: events.OpenSSH, SSHUsername: "deploy",
+			SourceIP: netip.MustParseAddr("100.64.0.25"), AuthMethod: "publickey",
+			TailscaleUserIdentity: "ops@example.com",
+		},
+		Decision: events.Decision{
+			TrustClassification: events.UntrustedTailnet,
+			Severity:            events.SeverityCritical,
+		},
+		DeviceHostname:    "laptop",
+		TailscaleDeviceID: "n1234567890abcdefghijkl",
+		PeerLogin:         "peer@example.com",
+	}
+
+	telegramText := telegramMessage(event)
+	for _, want := range []string{
+		"TAILSCALE DEVICE ACCESS DETECTED",
+		"RECOGNIZED BY TAILSCALE",
+		"NOT TRUSTED BY TAILWATCH",
+		"OpenSSH over Tailscale",
+		"n1234567890abcdefghijkl",
+		"Trusted device IDs",
+		"&lt;edge&amp;prod&gt;",
+	} {
+		if !strings.Contains(telegramText, want) {
+			t.Errorf("Telegram special message missing %q:\n%s", want, telegramText)
+		}
+	}
+	if len([]rune(telegramText)) > 4096 {
+		t.Fatalf("Telegram special message exceeded limit: %d", len([]rune(telegramText)))
+	}
+
+	whatsappText := whatsappMessage(event)
+	for _, want := range []string{
+		"TAILSCALE DEVICE ACCESS DETECTED",
+		"Recognized by Tailscale",
+		"Not trusted by Tailwatch",
+		"OpenSSH over Tailscale",
+		"n1234567890abcdefghijkl",
+		"Trusted device IDs",
+	} {
+		if !strings.Contains(whatsappText, want) {
+			t.Errorf("WhatsApp special message missing %q:\n%s", want, whatsappText)
+		}
+	}
+
+	parameters := whatsappParameters(event, "structured_v2")
+	if len(parameters) != 7 {
+		t.Fatalf("structured_v2 parameters=%d", len(parameters))
+	}
+	wantV2 := []string{"<edge&prod>", "deploy", "100.64.0.25", "OpenSSH over Tailscale",
+		"Recognized · Not trusted · CRITICAL", "2026-12-20 19:16:00 UTC", "n1234567890abcdefghijkl"}
+	for i, want := range wantV2 {
+		if parameters[i]["text"] != want {
+			t.Errorf("structured_v2 parameter[%d]=%q, want %q", i, parameters[i]["text"], want)
+		}
+	}
+}
+
 func TestWhatsAppStructuredPayloadAndSafeFallbacks(t *testing.T) {
 	token := "WHATSAPP_ACCESS_SECRET"
 	cfg := config.WhatsAppConfig{

@@ -253,8 +253,8 @@ func (c *Config) Validate() error {
 		if !graphVersion.MatchString(w.APIVersion) || strings.TrimSpace(w.Template) == "" || strings.TrimSpace(w.Language) == "" {
 			return errors.New("whatsapp requires api_version (vN.N), template and language")
 		}
-		if w.MessageFormat != "" && w.MessageFormat != "single_message" && w.MessageFormat != "structured" {
-			return errors.New("whatsapp message_format must be single_message or structured")
+		if w.MessageFormat != "" && w.MessageFormat != "single_message" && w.MessageFormat != "structured" && w.MessageFormat != "structured_v2" {
+			return errors.New("whatsapp message_format must be single_message, structured, or structured_v2")
 		}
 	default:
 		return fmt.Errorf("unknown notification provider %q", c.Notification.Provider)

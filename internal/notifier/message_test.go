@@ -26,7 +26,7 @@ func TestMessagesUseOnlyAvailableIdentity(t *testing.T) {
 	login.DeviceHostname = "test\nbox"
 	login.PeerLogin = "a@example.com"
 	text = message(login)
-	if !strings.Contains(text, "OpenSSH (Tailscale peer)") || !strings.Contains(text, "peer owner a@example.com") || !strings.Contains(text, "device test box") || strings.Contains(text, "\n") {
+	if !strings.Contains(text, "OpenSSH over Tailscale") || !strings.Contains(text, "peer owner a@example.com") || !strings.Contains(text, "device test box") || strings.Contains(text, "\n") {
 		t.Fatal(text)
 	}
 }

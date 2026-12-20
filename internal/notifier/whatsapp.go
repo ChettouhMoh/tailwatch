@@ -28,7 +28,7 @@ func newWhatsApp(cfg config.WhatsAppConfig, token string) (*whatsApp, error) {
 	if !graphVersionPattern.MatchString(cfg.APIVersion) {
 		return nil, errors.New("whatsapp requires a valid Graph API version")
 	}
-	if cfg.MessageFormat != "" && cfg.MessageFormat != "single_message" && cfg.MessageFormat != "structured" {
+	if cfg.MessageFormat != "" && cfg.MessageFormat != "single_message" && cfg.MessageFormat != "structured" && cfg.MessageFormat != "structured_v2" {
 		return nil, errors.New("whatsapp message format is invalid")
 	}
 	return &whatsApp{config: cfg, token: token, client: newHTTPClient(), baseURL: "https://graph.facebook.com"}, nil
@@ -67,6 +67,26 @@ func whatsappParameters(event events.Event, format string) []map[string]string {
 		return []map[string]string{{"type": "text", "text": whatsappMessage(event)}}
 	}
 	d := details(event)
+	if format == "structured_v2" {
+		deviceID := d.deviceID
+		if deviceID == "" {
+			deviceID = "Unknown Tailscale Device ID"
+		}
+		values := []string{
+			fieldOr(d.server, "Unknown server"),
+			fieldOr(d.username, "Unknown account"),
+			fieldOr(d.sourceIP, "Unknown address"),
+			d.accessMethod,
+			humanClassification(event.TrustClassification) + " · " + fieldOr(d.severity, "UNKNOWN"),
+			fieldOr(d.timestamp, "Unknown time"),
+			deviceID,
+		}
+		parameters := make([]map[string]string, 0, len(values))
+		for _, value := range values {
+			parameters = append(parameters, map[string]string{"type": "text", "text": value})
+		}
+		return parameters
+	}
 	values := []string{
 		fieldOr(d.server, "Unknown server"),
 		fieldOr(d.username, "Unknown account"),
@@ -87,6 +107,9 @@ func whatsappParameters(event events.Event, format string) []map[string]string {
 
 func whatsappMessage(event events.Event) string {
 	d := details(event)
+	if isUntrustedTailnet(event) {
+		return whatsappUntrustedMessage(d)
+	}
 	lines := []string{"🔐 SSH LOGIN DETECTED"}
 	classificationParts := make([]string, 0, 2)
 	if d.classification != "" {
@@ -145,11 +168,63 @@ func whatsappMessage(event events.Event) string {
 	return strings.Join(lines, "\n")
 }
 
+func whatsappUntrustedMessage(d loginDetails) string {
+	lines := []string{
+		"🔐 TAILSCALE DEVICE ACCESS DETECTED",
+		"",
+		"A device from your Tailscale network accessed this server through OpenSSH over Tailscale.",
+		"",
+		"IDENTITY STATUS",
+		"✓ Recognized by Tailscale",
+		"⚠ Not trusted by Tailwatch",
+		"",
+		"The peer was successfully identified, but it does not match your Tailwatch trusted list.",
+		"",
+		"ACCESS DETAILS",
+	}
+	if d.deviceHostname != "" {
+		lines = append(lines, "Device: "+d.deviceHostname)
+	}
+	if d.deviceID != "" {
+		lines = append(lines, "", "TAILSCALE DEVICE ID", d.deviceID)
+	}
+	if d.peerLogin != "" {
+		lines = append(lines, "Tailscale owner: "+d.peerLogin)
+	}
+	if d.tailscaleUser != "" {
+		lines = append(lines, "Tailscale identity: "+d.tailscaleUser)
+	}
+	if d.sourceIP != "" {
+		lines = append(lines, "Source IP: "+d.sourceIP)
+	}
+	if d.server != "" {
+		lines = append(lines, "Server: "+d.server)
+	}
+	if d.username != "" {
+		lines = append(lines, "Server account: "+d.username)
+	}
+	if d.authMethod != "" {
+		lines = append(lines, "Authentication: "+d.authMethod)
+	}
+	if d.timestamp != "" {
+		lines = append(lines, "Time: "+d.timestamp)
+	}
+	lines = append(lines, "", "CRITICAL", "", "TAILWATCH")
+	if d.deviceID != "" {
+		lines = append(lines, "", "P.S. If you trust this device, copy the Device ID above and add it under:")
+		lines = append(lines, "Tailwatch → Trust & Allowlists → Tailscale identity → Trusted device IDs.")
+		lines = append(lines, "This trusts this specific device without automatically trusting all eligible devices belonging to its owner.")
+	} else {
+		lines = append(lines, "", "P.S. The peer has no Tailscale Device ID available, so no Device ID can be added to Trusted device IDs.")
+	}
+	return strings.Join(lines, "\n")
+}
+
 func accessMethod(event events.Event) string {
 	switch event.SSHServer {
 	case events.OpenSSH:
 		if event.TailscaleDeviceID != "" {
-			return "OpenSSH (Tailscale peer)"
+			return "OpenSSH over Tailscale"
 		}
 		return "OpenSSH"
 	case events.TailscaleSSH:

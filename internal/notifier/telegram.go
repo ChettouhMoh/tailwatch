@@ -61,6 +61,9 @@ func (t *telegram) Send(ctx context.Context, e events.Event) error {
 
 func telegramMessage(e events.Event) string {
 	d := details(e)
+	if isUntrustedTailnet(e) {
+		return telegramUntrustedMessage(e, d)
+	}
 	classification := fieldOr(d.classification, "UNKNOWN")
 	severity := fieldOr(d.severity, "UNKNOWN")
 	lines := []string{
@@ -113,6 +116,64 @@ func telegramMessage(e events.Event) string {
 	}
 	lines = append(lines, "", "TAILWATCH")
 	return strings.Join(lines, "\n")
+}
+
+func telegramUntrustedMessage(e events.Event, d loginDetails) string {
+	lines := []string{
+		"🔐 <b>TAILSCALE DEVICE ACCESS DETECTED</b>",
+		"",
+		"A device from your Tailscale network accessed this server through OpenSSH over Tailscale.",
+		"",
+		"<b>IDENTITY STATUS</b>",
+		"<b>✓ RECOGNIZED BY TAILSCALE</b>",
+		"<b>⚠ NOT TRUSTED BY TAILWATCH</b>",
+		"",
+		"The peer was successfully identified, but it does not match your Tailwatch trusted list.",
+		"",
+		"<b>ACCESS DETAILS</b>",
+	}
+	if d.deviceHostname != "" {
+		lines = append(lines, "Device: "+telegramCode(d.deviceHostname))
+	}
+	if d.deviceID != "" {
+		lines = append(lines, "", "<b>TAILSCALE DEVICE ID</b>", "<code>"+html.EscapeString(d.deviceID)+"</code>")
+	}
+	if d.peerLogin != "" {
+		lines = append(lines, "Tailscale owner: "+telegramCode(d.peerLogin))
+	}
+	if d.tailscaleUser != "" {
+		lines = append(lines, "Tailscale identity: "+telegramCode(d.tailscaleUser))
+	}
+	if d.sourceIP != "" {
+		lines = append(lines, "Source IP: "+telegramCode(d.sourceIP))
+	}
+	if d.server != "" {
+		lines = append(lines, "Server: "+telegramCode(d.server))
+	}
+	if d.username != "" {
+		lines = append(lines, "Server account: "+telegramCode(d.username))
+	}
+	if d.authMethod != "" {
+		lines = append(lines, "Authentication: "+telegramCode(d.authMethod))
+	}
+	if d.timestamp != "" {
+		lines = append(lines, "Time: "+telegramCode(d.timestamp))
+	}
+	lines = append(lines, "", "<b>CRITICAL</b>")
+	lines = append(lines, "", "<b>TAILWATCH</b>")
+	if d.deviceID != "" {
+		lines = append(lines, "", "P.S. If you trust this device, copy the Device ID above and add it under:")
+		lines = append(lines, "<b>Tailwatch → Trust &amp; Allowlists → Tailscale identity → Trusted device IDs.</b>")
+		lines = append(lines, "This trusts this specific device without automatically trusting all eligible devices belonging to its owner.")
+	} else {
+		lines = append(lines, "", "P.S. The peer has no Tailscale Device ID available, so no Device ID can be added to Trusted device IDs.")
+	}
+	message := strings.Join(lines, "\n")
+	runes := []rune(message)
+	if len(runes) > 4096 {
+		message = string(runes[:4096])
+	}
+	return message
 }
 
 func telegramCode(value string) string {
