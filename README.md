@@ -22,9 +22,9 @@ Choose the SSH implementation with `monitor.mode` in [config.example.json](confi
 | Mode | What Tailwatch reads |
 | --- | --- |
 | `openssh` | Successful `Accepted ...` authentication records from OpenSSH in the system journal. This covers both direct OpenSSH access and OpenSSH connections transported over Tailscale; the latter does not use a separate collector. |
-| `tailscale` | Successful Tailscale SSH login audit records. Tailwatch prefers audit records in journald, then a readable `/var/log/audit/audit.log`, and falls back to version-sensitive `tailscaled` diagnostic messages when neither audit source is available. |
+| `tailscale` | Successful Tailscale SSH login records. Tailwatch prefers kernel audit records in journald, then a readable `/var/log/audit/audit.log`, and falls back to strictly parsed successful login diagnostics from `tailscaled.service` when neither audit source is available. |
 
-When Tailscale is installed and a peer can be resolved, Tailwatch enriches OpenSSH events from tailnet addresses with peer identity. The recorded source address remains the address present in the log.
+When Tailscale is installed and a peer can be resolved, Tailwatch enriches OpenSSH events from tailnet addresses with peer identity. The recorded source address remains the address present in the log. Tailscale SSH monitoring prefers structured kernel audit login records from journald, then a readable auditd file, and falls back to strictly recognized successful login messages from `tailscaled.service`. Whether the local Tailscale SSH server is enabled is read from the `RunSSH` preference; advertising the SSH capability alone does not mean the server is enabled.
 
 Allowlisted logins are still recorded and can generate notifications; trust classification does not suppress events. Trusted users, device IDs, and exact IP addresses can be managed in the dashboard. CIDR ranges are not supported.
 

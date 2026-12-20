@@ -24,3 +24,41 @@ func TestSelectAuditSource(t *testing.T) {
 		})
 	}
 }
+
+func TestJournalProbeRequiresAnEntry(t *testing.T) {
+	for _, output := range [][]byte{nil, []byte(" \n"), []byte(`{}`), []byte(`{"MESSAGE":null}`)} {
+		if journalProbeHasEntry(output, nil) {
+			t.Errorf("empty or incomplete journal output was considered available: %q", output)
+		}
+	}
+	if !journalProbeHasEntry([]byte(`{"MESSAGE":"type=USER_LOGIN res=success"}`), nil) {
+		t.Fatal("journal record was not detected")
+	}
+	sub, source := selectAuditSource(journalProbeHasEntry(nil, nil), false)
+	if sub != SubLegacy || source != AuditSourceLegacy {
+		t.Fatalf("empty journal query selected (%q, %q), want legacy fallback", sub, source)
+	}
+}
+
+func TestParseTailscaleSSHPreference(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		data        string
+		wantEnabled bool
+		wantKnown   bool
+	}{
+		{"enabled preference", `{"RunSSH":true}`, true, true},
+		{"disabled preference", `{"RunSSH":false}`, false, true},
+		{"advertised capability only", `{"Self":{"Capabilities":["https://tailscale.com/cap/ssh"]}}`, false, false},
+		{"missing preference", `{}`, false, false},
+		{"invalid JSON", `{`, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			enabled, known := parseTailscaleSSHPreference([]byte(test.data))
+			if enabled != test.wantEnabled || known != test.wantKnown {
+				t.Fatalf("parseTailscaleSSHPreference() = (%v, %v), want (%v, %v)",
+					enabled, known, test.wantEnabled, test.wantKnown)
+			}
+		})
+	}
+}

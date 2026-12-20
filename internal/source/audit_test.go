@@ -1,7 +1,10 @@
 package source
 
 import (
+	"encoding/json"
 	"testing"
+
+	"tailwatch/internal/events"
 )
 
 // journald auditd-forwarded record (MESSAGE payload).
@@ -48,6 +51,53 @@ func TestParseAuditKernel(t *testing.T) {
 	s := auditSession(a, "cursor-y")
 	if s.ID != "cursor-y" {
 		t.Fatalf("expected cursor fallback id, got %q", s.ID)
+	}
+}
+
+func TestParseTailscaleSSHLoginDiagnostic(t *testing.T) {
+	const message = "audit: SSH login: user=tailwatch-demo uid=1001 from=100.106.34.101 ts_user=chettouhmoh80@gmail.com node=desktop-m59vso3.tail1270d2.ts.net."
+	data, _ := json.Marshal(message)
+	record := Record{
+		Cursor: "s=abc;i=123", Unit: "tailscaled.service", Command: "tailscaled",
+		Micros: "1768468810000000", Host: "server", Message: data,
+	}
+	session, err := record.Session()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session == nil {
+		t.Fatal("expected Tailscale SSH audit diagnostic to parse")
+	}
+	if session.ID != "tailscale-ssh-s=abc;i=123" ||
+		session.SSHUsername != "tailwatch-demo" ||
+		session.SourceIP.String() != "100.106.34.101" ||
+		session.TailscaleUserIdentity != "chettouhmoh80@gmail.com" ||
+		session.SSHServer != events.TailscaleSSH {
+		t.Fatalf("incorrect diagnostic session: %+v", session)
+	}
+
+	duplicate, err := record.Session()
+	if err != nil || duplicate == nil || duplicate.ID != session.ID {
+		t.Fatalf("duplicate diagnostic did not retain its event ID: session=%+v err=%v", duplicate, err)
+	}
+}
+
+func TestRejectsInsufficientTailscaleSSHDiagnostics(t *testing.T) {
+	for _, message := range []string{
+		"audit: SSH login failed: user=admin uid=1001 from=100.106.34.101 ts_user=user@example.com node=device.example.ts.net",
+		"audit: SSH login: user=admin uid=1001 from=not-an-ip ts_user=user@example.com node=device.example.ts.net",
+		"audit: SSH login: user=admin from=100.106.34.101 ts_user=user@example.com node=device.example.ts.net",
+		"diagnostic: SSH login: user=admin uid=1001 from=100.106.34.101 ts_user=user@example.com node=device.example.ts.net",
+	} {
+		data, _ := json.Marshal(message)
+		record := Record{
+			Unit: "tailscaled.service", Command: "tailscaled",
+			Micros: "1768468810000000", Host: "server", Message: data,
+		}
+		session, err := record.Session()
+		if err != nil || session != nil {
+			t.Errorf("unexpectedly accepted diagnostic %q: session=%+v err=%v", message, session, err)
+		}
 	}
 }
 

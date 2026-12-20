@@ -1,7 +1,11 @@
 package source
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/netip"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"tailwatch/internal/events"
@@ -10,6 +14,8 @@ import (
 // auditUserLoginType is AUDIT_USER_LOGIN from linux/audit.h. Tailscale emits
 // this message type for successful Tailscale SSH authentication.
 const auditUserLoginType = "1112"
+
+var tailscaleSSHLogin = regexp.MustCompile(`^audit: SSH login: user=([^\s]+) uid=([0-9]+) from=([^\s]+) ts_user=([^\s]+) node=([^\s]+)$`)
 
 // auditLogin is the parsed form of a successful Tailscale SSH audit record.
 type auditLogin struct {
@@ -134,6 +140,42 @@ func auditSession(a *auditLogin, fallbackID string) events.Session {
 		SSHUsername:           a.LocalUser,
 		TailscaleUserIdentity: a.TailscaleUs,
 		AuthMethod:            "audit",
+	}
+}
+
+// tailscaleDiagnosticSession accepts only the observed, explicit successful
+// login format. Other tailscaled diagnostics are not authentication evidence.
+func tailscaleDiagnosticSession(record Record, msg string) *events.Session {
+	fields := tailscaleSSHLogin.FindStringSubmatch(msg)
+	if fields == nil {
+		return nil
+	}
+	if _, err := strconv.ParseUint(fields[2], 10, 32); err != nil {
+		return nil
+	}
+	ip, err := netip.ParseAddr(fields[3])
+	if err != nil || ip.Zone() != "" {
+		return nil
+	}
+	node := strings.TrimSuffix(fields[5], ".")
+	if node == "" {
+		return nil
+	}
+
+	id := record.Cursor
+	if id == "" {
+		sum := sha256.Sum256([]byte(record.Host + "\x00" + record.Micros + "\x00" + msg))
+		id = fmt.Sprintf("tailscale-ssh-%x", sum[:])
+	} else {
+		id = "tailscale-ssh-" + id
+	}
+	return &events.Session{
+		ID:                    id,
+		SSHServer:             events.TailscaleSSH,
+		SourceIP:              ip.Unmap(),
+		SSHUsername:           fields[1],
+		AuthMethod:            "audit",
+		TailscaleUserIdentity: fields[4],
 	}
 }
 

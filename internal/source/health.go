@@ -16,7 +16,7 @@ const (
 	AuditSourceJournal AuditSource = "journal"
 	// AuditSourceFile uses /var/log/audit/audit.log via auditd.
 	AuditSourceFile AuditSource = "file"
-	// AuditSourceLegacy uses version-sensitive tailscaled diagnostic messages.
+	// AuditSourceLegacy uses recognized successful login messages from tailscaled.
 	AuditSourceLegacy AuditSource = "legacy"
 )
 
@@ -39,6 +39,7 @@ type Health struct {
 	OpenSSHSource      bool       `json:"openssh_source"`
 	TailscaleInstalled bool       `json:"tailscale_installed"`
 	TailscaleSSH       bool       `json:"tailscale_ssh"`
+	TailscaleSSHDetail string     `json:"tailscale_ssh_detail,omitempty"`
 	AuditAvailable     bool       `json:"audit_available"`
 	AuditDetail        string     `json:"audit_detail,omitempty"`
 	IdentityResolver   bool       `json:"identity_resolver"`
@@ -55,7 +56,7 @@ func Detect(ctx context.Context, mode Mode, tailscaleBinary string) (Health, Tai
 
 	// Probe each source independently. In particular, audit transport
 	// availability must not depend on whether OpenSSH is readable.
-	h.JournalReadable = probeJournal(ctx, "_COMM=sshd")
+	h.JournalReadable = probeJournalAccess(ctx)
 	if !h.JournalReadable {
 		h.Notes = append(h.Notes, "systemd journal is not readable; SSH monitoring will not receive events")
 	}
@@ -64,7 +65,9 @@ func Detect(ctx context.Context, mode Mode, tailscaleBinary string) (Health, Tai
 	h.TailscaleInstalled = probeCommand(ctx, tailscaleBinary, "version")
 	if h.TailscaleInstalled {
 		h.IdentityResolver = true
-		h.TailscaleSSH = probeTailscaleSSH(ctx, tailscaleBinary)
+		h.TailscaleSSH, h.TailscaleSSHDetail = probeTailscaleSSH(ctx, tailscaleBinary)
+	} else {
+		h.TailscaleSSHDetail = "Tailscale is not installed; the local RunSSH preference cannot be checked."
 	}
 
 	auditJournalAvailable := probeJournal(ctx, "_TRANSPORT=audit")
@@ -77,8 +80,8 @@ func Detect(ctx context.Context, mode Mode, tailscaleBinary string) (Health, Tai
 	case AuditSourceFile:
 		h.AuditDetail = "auditd log readable at /var/log/audit/audit.log"
 	default:
-		h.AuditDetail = "kernel audit source unavailable; using legacy tailscaled diagnostics"
-		h.Notes = append(h.Notes, "Tailscale SSH uses the version-sensitive diagnostic log parser; audit events are not available")
+		h.AuditDetail = "No kernel audit records are available in journald and /var/log/audit/audit.log is unreadable; collecting recognized SSH login records from tailscaled.service."
+		h.Notes = append(h.Notes, "Tailscale SSH is using the tailscaled.service journal fallback because no kernel audit source is available")
 	}
 	if mode == ModeTailscale && !h.TailscaleInstalled {
 		h.Notes = append(h.Notes, "Tailscale is not installed; Tailscale SSH monitoring cannot receive events")
@@ -100,8 +103,27 @@ func selectAuditSource(auditJournalAvailable, auditFileAvailable bool) (Tailscal
 func probeJournal(ctx context.Context, match string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "journalctl", "--no-pager", "--no-tail", "-n", "1", "-o", "json", match)
-	return cmd.Run() == nil
+	out, err := exec.CommandContext(ctx, "journalctl", "--no-pager", "-n", "1", "-o", "json", match).Output()
+	return journalProbeHasEntry(out, err)
+}
+
+func journalProbeHasEntry(output []byte, queryErr error) bool {
+	if queryErr != nil {
+		return false
+	}
+	var record struct {
+		Message json.RawMessage `json:"MESSAGE"`
+	}
+	if err := json.Unmarshal(output, &record); err != nil {
+		return false
+	}
+	return len(record.Message) > 0 && string(record.Message) != "null"
+}
+
+func probeJournalAccess(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "journalctl", "--no-pager", "-n", "0").Run() == nil
 }
 
 func probeCommand(ctx context.Context, name string, args ...string) bool {
@@ -110,23 +132,33 @@ func probeCommand(ctx context.Context, name string, args ...string) bool {
 	return exec.CommandContext(ctx, name, args...).Run() == nil
 }
 
-// probeTailscaleSSH reports whether the local node advertises Tailscale SSH.
-func probeTailscaleSSH(ctx context.Context, binary string) bool {
+// probeTailscaleSSH reads the local RunSSH preference; capability advertisement
+// alone does not establish that the node is configured to run the SSH server.
+func probeTailscaleSSH(ctx context.Context, binary string) (bool, string) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, binary, "status", "--json").Output()
+	out, err := exec.CommandContext(ctx, binary, "debug", "prefs").Output()
 	if err != nil {
-		return false
+		return false, "Could not read the local Tailscale RunSSH preference."
 	}
-	var status struct {
-		Self struct {
-			TailscaleSSHEnabled bool `json:"TailscaleSSHEnabled"`
-		} `json:"Self"`
+	enabled, known := parseTailscaleSSHPreference(out)
+	if !known {
+		return false, "Tailscale preferences did not report RunSSH; an advertised SSH capability does not confirm that SSH is enabled."
 	}
-	if json.Unmarshal(out, &status) != nil {
-		return false
+	if enabled {
+		return true, "The local Tailscale RunSSH preference is enabled."
 	}
-	return status.Self.TailscaleSSHEnabled
+	return false, "The local Tailscale RunSSH preference is disabled."
+}
+
+func parseTailscaleSSHPreference(data []byte) (enabled, known bool) {
+	var preferences struct {
+		RunSSH *bool `json:"RunSSH"`
+	}
+	if err := json.Unmarshal(data, &preferences); err != nil || preferences.RunSSH == nil {
+		return false, false
+	}
+	return *preferences.RunSSH, true
 }
 
 func fileReadable(path string) bool {

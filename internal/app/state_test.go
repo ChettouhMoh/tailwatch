@@ -119,6 +119,36 @@ func TestStandaloneGrantProducesUnknownAlert(t *testing.T) {
 	}
 }
 
+func TestDuplicateTailscaleAuditDiagnosticIsDeduplicated(t *testing.T) {
+	a := New(&config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	lookups := 0
+	a.resolve = func(context.Context, netip.Addr) (*tailscale.Device, error) {
+		lookups++
+		return &tailscale.Device{
+			ID: "n-device", Hostname: "desktop", LoginName: "chettouhmoh80@gmail.com",
+		}, nil
+	}
+	var sent []events.Event
+	a.notify = func(_ context.Context, event events.Event) error {
+		sent = append(sent, event)
+		return nil
+	}
+	message, _ := json.Marshal("audit: SSH login: user=tailwatch-demo uid=1001 from=100.106.34.101 ts_user=chettouhmoh80@gmail.com node=desktop-m59vso3.tail1270d2.ts.net.")
+	record := source.Record{
+		Cursor: "s=abc;i=123", Unit: "tailscaled.service", Command: "tailscaled",
+		Host: "server", Micros: "1768468810000000", Message: message,
+	}
+	stream := stream{app: a, state: &checkpoint{}}
+	for i := 0; i < 2; i++ {
+		if err := stream.handle(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if lookups != 1 || len(sent) != 1 || sent[0].SSHUsername != "tailwatch-demo" {
+		t.Fatalf("lookups=%d sent=%+v", lookups, sent)
+	}
+}
+
 func TestOpenSSHPeerEnrichment(t *testing.T) {
 	cfg := &config.Config{TrustedUsers: []string{"alice@example.com"}}
 	a := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)

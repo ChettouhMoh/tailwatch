@@ -278,7 +278,7 @@ function monitoringSourceRows(h){
     monitoringBooleanSource('Tailscale installed',h.tailscale_installed,tailscaleNeeded,
       tailscaleNeeded?'Required for Tailscale SSH monitoring.':'Optional for OpenSSH monitoring.',!tailscaleNeeded),
     monitoringBooleanSource('Tailscale SSH enabled',h.tailscale_ssh,tailscaleNeeded,
-      tailscaleNeeded?'Tailscale SSH capability detected on this host.':'Not required in OpenSSH mode.',!tailscaleNeeded),
+      tailscaleNeeded?(h.tailscale_ssh_detail||'Tailscale SSH enabled state is determined from the local RunSSH preference, not capability advertisement.'):'Not required in OpenSSH mode.',!tailscaleNeeded),
     monitoringBooleanSource('Audit source available',h.audit_available,tailscaleNeeded,
       h.audit_detail||(!tailscaleNeeded?'Only used for Tailscale SSH monitoring.':''),!tailscaleNeeded),
     monitoringSourceCard('Selected audit source',tailscaleNeeded?auditLabel:'Not required',

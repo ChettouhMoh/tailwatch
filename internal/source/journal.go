@@ -60,6 +60,9 @@ func (r Record) Session() (*events.Session, error) {
 	switch {
 	case r.Unit == "tailscaled.service" && r.Command == "tailscaled":
 		session, err = tailscaleSession(msg)
+		if session == nil && err == nil {
+			session = tailscaleDiagnosticSession(r, msg)
+		}
 	case r.UID == "0" && (r.Command == "sshd" || r.Command == "sshd-session" || r.Command == "sshd-auth"):
 		session, err = r.openSSHSession(msg)
 	}

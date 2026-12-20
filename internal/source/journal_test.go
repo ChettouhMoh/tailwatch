@@ -41,6 +41,46 @@ func TestSessionRecord(t *testing.T) {
 	}
 }
 
+func TestJournalFiltersSelectExpectedSources(t *testing.T) {
+	tests := []struct {
+		name string
+		mode Mode
+		sub  TailscaleSubSource
+		want []string
+	}{
+		{
+			name: "OpenSSH",
+			mode: ModeOpenSSH,
+			want: []string{"_UID=0", "_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"},
+		},
+		{
+			name: "kernel audit",
+			mode: ModeTailscale,
+			sub:  SubAudit,
+			want: []string{"_TRANSPORT=audit"},
+		},
+		{
+			name: "tailscaled diagnostics fallback",
+			mode: ModeTailscale,
+			sub:  SubLegacy,
+			want: []string{"_SYSTEMD_UNIT=tailscaled.service", "_COMM=tailscaled"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := journalFilters(test.mode, test.sub)
+			if len(got) != len(test.want) {
+				t.Fatalf("journalFilters()=%v, want %v", got, test.want)
+			}
+			for i := range test.want {
+				if got[i] != test.want[i] {
+					t.Fatalf("journalFilters()=%v, want %v", got, test.want)
+				}
+			}
+		})
+	}
+}
+
 func TestReadRejectsBrokenExport(t *testing.T) {
 	err := Read(context.Background(), strings.NewReader("{}\nnot-json"), func(Record) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "line 2") {
