@@ -114,19 +114,33 @@ func (a *App) finishPending(ctx context.Context, s *checkpoint, path string) err
 }
 
 type stream struct {
-	app       *App
-	state     *checkpoint
-	statePath string
-	lastSave  time.Time
-	delivered int
-	malformed int
+	app          *App
+	state        *checkpoint
+	statePath    string
+	recordParser *source.SessionParser
+	lastSave     time.Time
+	delivered    int
+	malformed    int
 }
 
 func (s *stream) handle(ctx context.Context, record source.Record) error {
 	if s.statePath != "" && record.Cursor == "" {
 		return errors.New("journal entry has no cursor")
 	}
-	session, err := record.Session()
+	if s.recordParser == nil {
+		s.recordParser = source.NewSessionParser(
+			source.SessionParserState{
+				InvocationID:     s.state.TailscaleInvocationID,
+				SessionLogFormat: s.state.TailscaleSessionLogFormat,
+				PendingSessions:  s.state.TailscalePendingSessions,
+			},
+		)
+	}
+	session, err := s.recordParser.Session(record)
+	parserState := s.recordParser.State()
+	s.state.TailscaleInvocationID = parserState.InvocationID
+	s.state.TailscaleSessionLogFormat = parserState.SessionLogFormat
+	s.state.TailscalePendingSessions = parserState.PendingSessions
 	if err != nil {
 		s.malformed++
 		s.app.logger.Warn("skipping malformed SSH login record", "error", err, "cursor", record.Cursor)

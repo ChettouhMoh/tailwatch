@@ -16,8 +16,8 @@ func TestSessionRecord(t *testing.T) {
 		name, unit, comm, msg string
 		want, invalid         bool
 	}{
-		{"start", "tailscaled.service", "tailscaled", message, true, false},
-		{"prefix and IPv6", "tailscaled.service", "tailscaled", "ssh: " + strings.Replace(message, "100.100.12.5", "fd7a:115c:a1e0::1", 1), true, false},
+		{"start", "tailscaled.service", "tailscaled", message, false, false},
+		{"prefix and IPv6", "tailscaled.service", "tailscaled", "ssh: " + strings.Replace(message, "100.100.12.5", "fd7a:115c:a1e0::1", 1), false, false},
 		{"grant fallback", "tailscaled.service", "tailscaled", `ssh-session(sess-20260115T092000-aabbccddee): access granted to alice@example.com as ssh-user "deploy"`, true, false},
 		{"failed authentication", "tailscaled.service", "tailscaled", "ssh-conn-1: access denied", false, false},
 		{"another service", "sshd.service", "tailscaled", message, false, false},
@@ -38,6 +38,51 @@ func TestSessionRecord(t *testing.T) {
 				t.Fatalf("incorrect session: %+v", session)
 			}
 		})
+	}
+}
+
+func TestTailscaleSessionParserUsesSuccessfulGrantAndSuppressesDiagnostic(t *testing.T) {
+	const sessionID = "sess-20260115T092000-aabbccddee"
+	messages := []string{
+		"ssh-session(" + sessionID + "): handling new SSH connection from alice@example.com (100.100.12.5) to ssh-user \"deploy\"",
+		"ssh-session(" + sessionID + "): access granted to alice@example.com as ssh-user \"deploy\"",
+		"audit: SSH login: user=deploy uid=1001 from=100.100.12.5 ts_user=alice@example.com node=laptop.example.ts.net.",
+	}
+	parser := NewSessionParser(SessionParserState{})
+	for i, message := range messages {
+		data, _ := json.Marshal(message)
+		session, err := parser.Session(Record{
+			Unit: "tailscaled.service", Command: "tailscaled", InvocationID: "invocation-1",
+			Message: data, Micros: "1768468800123456", Host: "vps",
+		})
+		if err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+		if i == 1 {
+			if session == nil || session.ID != sessionID || session.SSHUsername != "deploy" ||
+				session.TailscaleUserIdentity != "alice@example.com" || session.SourceIP.String() != "100.100.12.5" {
+				t.Fatalf("grant did not produce attributed session: %+v", session)
+			}
+		} else if session != nil {
+			t.Fatalf("record %d unexpectedly produced a session: %+v", i, session)
+		}
+	}
+}
+
+func TestTailscaleSessionParserRejectsIncompleteConnection(t *testing.T) {
+	parser := NewSessionParser(SessionParserState{})
+	for _, message := range []string{
+		"ssh-session(sess-failed): handling new SSH connection from alice@example.com (100.100.12.5) to ssh-user \"deploy\"",
+		"ssh-session(sess-failed): access denied",
+	} {
+		data, _ := json.Marshal(message)
+		session, err := parser.Session(Record{
+			Unit: "tailscaled.service", Command: "tailscaled", Message: data,
+			Micros: "1768468800123456", Host: "vps",
+		})
+		if err != nil || session != nil {
+			t.Fatalf("incomplete connection produced session=%+v error=%v", session, err)
+		}
 	}
 }
 

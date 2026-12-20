@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"tailwatch/internal/config"
 	"tailwatch/internal/events"
@@ -37,6 +38,11 @@ func TestFailedDeliverySurvivesRestart(t *testing.T) {
 	offline := errors.New("offline")
 	a.notify = func(context.Context, events.Event) error { return offline }
 	reader := stream{app: a, state: state, statePath: path}
+	if err := reader.handle(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	grant, _ := json.Marshal(`ssh-session(sess-original): access granted to admin as ssh-user "ops"`)
+	record.Cursor, record.Message = "c2", grant
 	if err := reader.handle(ctx, record); !errors.Is(err, offline) {
 		t.Fatalf("unexpected delivery result: %v", err)
 	}
@@ -44,7 +50,7 @@ func TestFailedDeliverySurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recovered.Cursor != "" || recovered.Pending == nil || recovered.Pending.Cursor != "c1" || recovered.Pending.Event.TailscaleDeviceID != "n-1" {
+	if recovered.Cursor != "c1" || recovered.Pending == nil || recovered.Pending.Cursor != "c2" || recovered.Pending.Event.TailscaleDeviceID != "n-1" {
 		t.Fatalf("lost undelivered alert: %+v", recovered)
 	}
 	var sent []events.Event
@@ -57,11 +63,10 @@ func TestFailedDeliverySurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recovered.Cursor != "c1" || recovered.Pending != nil {
+	if recovered.Cursor != "c2" || recovered.Pending != nil {
 		t.Fatalf("bad recovered state: %+v", recovered)
 	}
 	reader = stream{app: a, state: recovered, statePath: path}
-	record.Cursor = "c2"
 	if err := reader.handle(ctx, record); err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +151,121 @@ func TestDuplicateTailscaleAuditDiagnosticIsDeduplicated(t *testing.T) {
 	}
 	if lookups != 1 || len(sent) != 1 || sent[0].SSHUsername != "tailwatch-demo" {
 		t.Fatalf("lookups=%d sent=%+v", lookups, sent)
+	}
+}
+
+func TestMixedTailscaleRecordsPersistOneEventAndOutboxDeliveryPerDestination(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "tailwatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, destination := range []string{"telegram", "whatsapp"} {
+		if err := store.SaveNotificationDestination(ctx, db, store.NotificationDestination{
+			ID: destination, Provider: destination, Enabled: true, Config: `{}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := New(&config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	a.SetDB(db)
+	a.persist = func(context.Context, events.Event) error { return nil }
+	a.resolve = func(context.Context, netip.Addr) (*tailscale.Device, error) {
+		return &tailscale.Device{
+			ID: "node-1", Hostname: "desktop", LoginName: "chettouhmoh80@gmail.com",
+		}, nil
+	}
+	record := func(cursor, message string) source.Record {
+		data, _ := json.Marshal(message)
+		return source.Record{
+			Cursor: cursor, Unit: "tailscaled.service", Command: "tailscaled",
+			InvocationID: "tailscaled-start-1", Host: "server",
+			Micros: "1768468800123456", Message: data,
+		}
+	}
+	const sessionID = "sess-20260115T092000-aabbccddee"
+	failedStart := record("cursor-failed-start", `ssh-session(sess-failed): handling new SSH connection from chettouhmoh80@gmail.com (100.106.34.101) to ssh-user "tailwatch-demo"`)
+	failed := record("cursor-failed", "ssh-session(sess-failed): access denied")
+	start := record("cursor-start", "ssh-session("+sessionID+"): handling new SSH connection from chettouhmoh80@gmail.com (100.106.34.101) to ssh-user \"tailwatch-demo\"")
+	grant := record("cursor-grant", "ssh-session("+sessionID+"): access granted to chettouhmoh80@gmail.com as ssh-user \"tailwatch-demo\"")
+	audit := record("cursor-audit", "audit: SSH login: user=tailwatch-demo uid=1001 from=100.106.34.101 ts_user=chettouhmoh80@gmail.com node=desktop-m59vso3.tail1270d2.ts.net.")
+
+	state := &checkpoint{Since: 1}
+	first := stream{app: a, state: state}
+	for _, record := range []source.Record{failedStart, failed} {
+		if err := first.handle(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var eventCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&eventCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventCount != 0 {
+		t.Fatalf("failed connection persisted %d events", eventCount)
+	}
+	first.lastSave = first.lastSave.Add(-time.Minute)
+	if err := first.handle(ctx, start); err != nil {
+		t.Fatal(err)
+	}
+	raw, ok, err := store.GetCheckpoint(ctx, db, "journal")
+	if err != nil || !ok {
+		t.Fatalf("start checkpoint missing: ok=%v err=%v", ok, err)
+	}
+	recovered, err := decodeCheckpoint(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Cursor != start.Cursor || recovered.TailscalePendingSessions[sessionID].SourceIP.String() != "100.106.34.101" {
+		t.Fatalf("pending Tailscale attribution not checkpointed: %+v", recovered)
+	}
+
+	restarted := stream{app: a, state: recovered}
+	for _, record := range []source.Record{grant, audit} {
+		if err := restarted.handle(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, record := range []source.Record{failedStart, failed, start, grant, audit} {
+		if err := restarted.handle(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&eventCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventCount != 1 {
+		t.Fatalf("persisted events=%d, want 1", eventCount)
+	}
+	var username, sourceIP, identity string
+	if err := db.QueryRowContext(ctx, `SELECT ssh_username, source_ip, tailscale_login FROM events WHERE id = ?`, sessionID).
+		Scan(&username, &sourceIP, &identity); err != nil {
+		t.Fatal(err)
+	}
+	if username != "tailwatch-demo" || sourceIP != "100.106.34.101" || identity != "chettouhmoh80@gmail.com" {
+		t.Fatalf("wrong persisted session attribution: user=%q ip=%q identity=%q", username, sourceIP, identity)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT destination_id, COUNT(*) FROM notification_deliveries GROUP BY destination_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := make(map[string]int)
+	for rows.Next() {
+		var destination string
+		var count int
+		if err := rows.Scan(&destination, &count); err != nil {
+			t.Fatal(err)
+		}
+		got[destination] = count
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got["telegram"] != 1 || got["whatsapp"] != 1 {
+		t.Fatalf("outbox deliveries=%v, want one per destination", got)
 	}
 }
 

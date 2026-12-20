@@ -31,7 +31,7 @@ func TestCLIReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	decoder := json.NewDecoder(&output)
-	for _, want := range []events.TrustClassification{events.Trusted, events.Unknown, events.External, events.Unknown} {
+	for _, want := range []events.TrustClassification{events.Trusted, events.External, events.Unknown} {
 		var event events.Event
 		if err := decoder.Decode(&event); err != nil {
 			t.Fatal(err)
@@ -97,7 +97,7 @@ func TestReplayWithoutChatCredentials(t *testing.T) {
 	if err := run(context.Background(), []string{"-config", path, "-replay", "../../testdata/journal.jsonl"}, &output, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Count(output.Bytes(), []byte("\n")) != 4 {
+	if bytes.Count(output.Bytes(), []byte("\n")) != 3 {
 		t.Fatal("missing replay events")
 	}
 }

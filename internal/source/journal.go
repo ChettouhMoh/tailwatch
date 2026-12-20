@@ -19,14 +19,15 @@ import (
 
 // journalctl encodes timestamps as decimal strings of microseconds since the Unix epoch.
 type Record struct {
-	Cursor    string          `json:"__CURSOR"`
-	Micros    string          `json:"__REALTIME_TIMESTAMP"`
-	Host      string          `json:"_HOSTNAME"`
-	Unit      string          `json:"_SYSTEMD_UNIT"`
-	Command   string          `json:"_COMM"`
-	UID       string          `json:"_UID"`
-	Transport string          `json:"_TRANSPORT"`
-	Message   json.RawMessage `json:"MESSAGE"`
+	Cursor       string          `json:"__CURSOR"`
+	Micros       string          `json:"__REALTIME_TIMESTAMP"`
+	Host         string          `json:"_HOSTNAME"`
+	Unit         string          `json:"_SYSTEMD_UNIT"`
+	InvocationID string          `json:"_SYSTEMD_INVOCATION_ID"`
+	Command      string          `json:"_COMM"`
+	UID          string          `json:"_UID"`
+	Transport    string          `json:"_TRANSPORT"`
+	Message      json.RawMessage `json:"MESSAGE"`
 }
 
 var (
@@ -35,7 +36,45 @@ var (
 	grantDetails  = regexp.MustCompile(`^access granted to (.*?) as ssh-user (".*")$`)
 )
 
+type SessionParserState struct {
+	InvocationID     string
+	SessionLogFormat bool
+	PendingSessions  map[string]events.Session
+}
+
+type SessionParser struct {
+	state SessionParserState
+}
+
+func NewSessionParser(state SessionParserState) *SessionParser {
+	pending := make(map[string]events.Session, len(state.PendingSessions))
+	for id, session := range state.PendingSessions {
+		pending[id] = session
+	}
+	state.PendingSessions = pending
+	return &SessionParser{state: state}
+}
+
+func (p *SessionParser) State() SessionParserState {
+	pending := make(map[string]events.Session, len(p.state.PendingSessions))
+	for id, session := range p.state.PendingSessions {
+		pending[id] = session
+	}
+	return SessionParserState{
+		InvocationID:     p.state.InvocationID,
+		SessionLogFormat: p.state.SessionLogFormat,
+		PendingSessions:  pending,
+	}
+}
+
 func (r Record) Session() (*events.Session, error) {
+	return NewSessionParser(SessionParserState{}).Session(r)
+}
+
+func (p *SessionParser) Session(r Record) (*events.Session, error) {
+	if p == nil {
+		p = NewSessionParser(SessionParserState{})
+	}
 	var msg string
 	if len(r.Message) == 0 {
 		return nil, nil
@@ -59,8 +98,9 @@ func (r Record) Session() (*events.Session, error) {
 	var err error
 	switch {
 	case r.Unit == "tailscaled.service" && r.Command == "tailscaled":
-		session, err = tailscaleSession(msg)
-		if session == nil && err == nil {
+		p.updateTailscaleInvocation(r.InvocationID)
+		session, err = p.tailscaleSession(msg)
+		if session == nil && err == nil && !p.state.SessionLogFormat {
 			session = tailscaleDiagnosticSession(r, msg)
 		}
 	case r.UID == "0" && (r.Command == "sshd" || r.Command == "sshd-session" || r.Command == "sshd-auth"):
@@ -86,8 +126,19 @@ func (r Record) Session() (*events.Session, error) {
 	return session, nil
 }
 
-// The detailed start and adjacent access grant describe the same Tailscale session.
-func tailscaleSession(msg string) (*events.Session, error) {
+func (p *SessionParser) updateTailscaleInvocation(invocationID string) {
+	if invocationID == "" {
+		return
+	}
+	if p.state.InvocationID != "" && p.state.InvocationID != invocationID {
+		p.state.SessionLogFormat = false
+		p.state.PendingSessions = make(map[string]events.Session)
+	}
+	p.state.InvocationID = invocationID
+}
+
+// Starts are retained for attribution, but only an access grant produces a login.
+func (p *SessionParser) tailscaleSession(msg string) (*events.Session, error) {
 	msg = strings.TrimPrefix(msg, "ssh: ")
 	header := sessionPrefix.FindStringSubmatch(msg)
 	if header == nil {
@@ -107,18 +158,43 @@ func tailscaleSession(msg string) (*events.Session, error) {
 			return nil, errors.New("invalid source IP in SSH start message")
 		}
 		ip, login, account = addr.Unmap(), fields[1], fields[3]
+		user, err := strconv.Unquote(account)
+		if err != nil || user == "" {
+			return nil, errors.New("invalid SSH account in start message")
+		}
+		if len(p.state.PendingSessions) >= 1024 {
+			clear(p.state.PendingSessions)
+		}
+		p.state.PendingSessions[header[1]] = events.Session{
+			ID:                    header[1],
+			SSHServer:             events.TailscaleSSH,
+			SourceIP:              ip,
+			SSHUsername:           user,
+			TailscaleUserIdentity: login,
+		}
+		return nil, nil
 	case strings.HasPrefix(detail, "access granted"):
 		fields := grantDetails.FindStringSubmatch(detail)
 		if fields == nil {
 			return nil, errors.New("unrecognized Tailscale SSH grant message format")
 		}
 		login, account = fields[1], fields[2]
+	case strings.HasPrefix(detail, "access denied"), strings.HasPrefix(detail, "access rejected"):
+		delete(p.state.PendingSessions, header[1])
+		return nil, nil
 	default:
 		return nil, nil
 	}
 	user, err := strconv.Unquote(account)
 	if err != nil || user == "" {
-		return nil, errors.New("invalid SSH account in start message")
+		return nil, errors.New("invalid SSH account in grant message")
+	}
+	p.state.SessionLogFormat = true
+	if start, ok := p.state.PendingSessions[header[1]]; ok {
+		delete(p.state.PendingSessions, header[1])
+		if start.SSHUsername == user && start.TailscaleUserIdentity == login {
+			return &start, nil
+		}
 	}
 	return &events.Session{
 		ID:                    header[1],
@@ -198,7 +274,7 @@ func followArgs(mode Mode, sub TailscaleSubSource, since int64, cursor string) [
 		start = "--after-cursor=" + cursor
 	}
 	args := []string{"--follow", "--no-tail", "--no-pager", "--output=json",
-		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_COMM,_UID,_TRANSPORT", start}
+		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,_COMM,_UID,_TRANSPORT", start}
 	return append(args, journalFilters(mode, sub)...)
 }
 
@@ -210,7 +286,7 @@ func Follow(ctx context.Context, since int64, cursor string, stderr io.Writer, h
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	args := []string{"--follow", "--no-tail", "--no-pager", "--output=json",
-		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_COMM,_UID,_TRANSPORT", start}
+		"--output-fields=MESSAGE,_HOSTNAME,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,_COMM,_UID,_TRANSPORT", start}
 	args = append(args, legacyFilters()...)
 	return runJournal(child, cancel, args, stderr, nil, handle)
 }

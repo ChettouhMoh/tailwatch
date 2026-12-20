@@ -21,10 +21,13 @@ type pendingEvent struct {
 }
 
 type checkpoint struct {
-	Since   int64         `json:"since"`
-	Cursor  string        `json:"cursor,omitempty"`
-	Recent  []string      `json:"recent,omitempty"`
-	Pending *pendingEvent `json:"pending,omitempty"`
+	Since                     int64                     `json:"since"`
+	Cursor                    string                    `json:"cursor,omitempty"`
+	Recent                    []string                  `json:"recent,omitempty"`
+	Pending                   *pendingEvent             `json:"pending,omitempty"`
+	TailscaleInvocationID     string                    `json:"tailscale_invocation_id,omitempty"`
+	TailscaleSessionLogFormat bool                      `json:"tailscale_session_log_format,omitempty"`
+	TailscalePendingSessions  map[string]events.Session `json:"tailscale_pending_sessions,omitempty"`
 }
 
 func marshalCheckpoint(state *checkpoint) (string, error) {
