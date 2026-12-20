@@ -65,7 +65,7 @@ func TestFailedDeliverySurvivesRestart(t *testing.T) {
 	if err := reader.handle(ctx, record); err != nil {
 		t.Fatal(err)
 	}
-	if lookups != 1 || len(sent) != 1 || sent[0].ID != "sess-original" || sent[0].TrustClassification != events.UnrecognizedTailnet {
+	if lookups != 1 || len(sent) != 1 || sent[0].ID != "sess-original" || sent[0].TrustClassification != events.UntrustedTailnet {
 		t.Fatalf("lookups=%d sent=%+v", lookups, sent)
 	}
 }

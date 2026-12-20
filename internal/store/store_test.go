@@ -54,6 +54,22 @@ func TestMigrationsAndVersion(t *testing.T) {
 	}
 }
 
+func TestHistoricalUnrecognizedClassificationIsNormalizedOnRead(t *testing.T) {
+	ctx, db := newTestDB(t)
+	legacy := sampleEvent("legacy", time.Unix(100, 0))
+	legacy.Classification = "UNRECOGNIZED_TAILNET"
+	if _, err := Append(ctx, db, AppendTx{Event: legacy}); err != nil {
+		t.Fatal(err)
+	}
+	event, err := GetEvent(ctx, db, "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if event.Classification != "UNTRUSTED_TAILNET" {
+		t.Fatalf("read classification=%q", event.Classification)
+	}
+}
+
 func TestMigrationV4PreservesAndSeparatesCheckpoints(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v3.db")
 	raw, err := sql.Open("sqlite", "file:"+path)
@@ -430,5 +446,23 @@ func TestInvalidPersistedTrustConfig(t *testing.T) {
 	}
 	if _, err := LoadTrustConfig(ctx, db, TrustConfig{}); err == nil {
 		t.Fatal("invalid persisted trust unexpectedly accepted")
+	}
+}
+
+func TestUntrustedFilterIncludesLegacyClassification(t *testing.T) {
+	ctx, db := newTestDB(t)
+	legacy := sampleEvent("legacy", time.Unix(100, 0))
+	legacy.Classification = "UNRECOGNIZED_TAILNET"
+	legacy.TS = time.Unix(100, 0)
+	if _, err := Append(ctx, db, AppendTx{Event: legacy}); err != nil {
+		t.Fatal(err)
+	}
+
+	events, err := QueryEvents(ctx, db, EventFilter{Classification: "UNTRUSTED_TAILNET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].ID != "legacy" {
+		t.Fatalf("legacy event missing from untrusted filter: %+v", events)
 	}
 }

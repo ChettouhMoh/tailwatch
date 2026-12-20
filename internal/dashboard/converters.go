@@ -142,7 +142,7 @@ func validateWhatsAppInput(wa whatsAppInput) error {
 	if !graphAPIVersion.MatchString(wa.APIVersion) {
 		return errors.New("WhatsApp API version must use the format vN.N")
 	}
-	if wa.MessageFormat != "single_message" && wa.MessageFormat != "structured" {
+	if wa.MessageFormat != "single_message" && wa.MessageFormat != "structured" && wa.MessageFormat != "structured_v2" {
 		return errors.New("WhatsApp message format is invalid")
 	}
 	return nil
@@ -207,6 +207,10 @@ func eventFromStore(e store.Event) events.Event {
 	if e.SourceIP != "" {
 		ip, _ = netip.ParseAddr(e.SourceIP)
 	}
+	classification := events.TrustClassification(e.Classification)
+	if classification == "UNRECOGNIZED_TAILNET" {
+		classification = events.UntrustedTailnet
+	}
 	return events.Event{
 		Session: events.Session{
 			ID: e.ID, Timestamp: e.TS, Server: e.Server,
@@ -215,7 +219,7 @@ func eventFromStore(e store.Event) events.Event {
 			TailscaleUserIdentity: e.TailscaleLogin,
 		},
 		Decision: events.Decision{
-			TrustClassification: events.TrustClassification(e.Classification),
+			TrustClassification: classification,
 			Severity:            events.Severity(e.Severity), Reason: e.Reason,
 		},
 		EventType:         "SSH_SESSION_STARTED",

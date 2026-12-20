@@ -36,6 +36,13 @@ type AppendTx struct {
 	Checkpoint     string // opaque checkpoint blob; empty to leave unchanged
 }
 
+func normalizeClassification(classification string) string {
+	if classification == "UNRECOGNIZED_TAILNET" {
+		return "UNTRUSTED_TAILNET"
+	}
+	return classification
+}
+
 // Append atomically stores an event, snapshots enabled destinations into
 // independent delivery rows, and advances the source checkpoint. Duplicate event IDs are ignored for the event and deliveries
 // rows but still advance the checkpoint. Returns true if a new event was stored.
@@ -140,8 +147,13 @@ func QueryEvents(ctx context.Context, db *sql.DB, f EventFilter) ([]Event, error
 		args = append(args, "%"+f.DeviceHostname+"%")
 	}
 	if f.Classification != "" {
-		where = append(where, "classification = ?")
-		args = append(args, f.Classification)
+		if f.Classification == "UNTRUSTED_TAILNET" {
+			where = append(where, "(classification = ? OR classification = ?)")
+			args = append(args, "UNTRUSTED_TAILNET", "UNRECOGNIZED_TAILNET")
+		} else {
+			where = append(where, "classification = ?")
+			args = append(args, f.Classification)
+		}
 	}
 	if f.Severity != "" {
 		where = append(where, "severity = ?")
@@ -179,6 +191,7 @@ func QueryEvents(ctx context.Context, db *sql.DB, f EventFilter) ([]Event, error
 			return nil, err
 		}
 		e.TS = time.Unix(ts, 0).UTC()
+		e.Classification = normalizeClassification(e.Classification)
 		out = append(out, e)
 	}
 	return out, rows.Err()
@@ -198,6 +211,7 @@ func GetEvent(ctx context.Context, db *sql.DB, id string) (*Event, error) {
 		return nil, err
 	}
 	e.TS = time.Unix(ts, 0).UTC()
+	e.Classification = normalizeClassification(e.Classification)
 	return &e, nil
 }
 

@@ -29,7 +29,7 @@ func Classify(cfg *config.Config, session events.Session, device *tailscale.Devi
 	case device != nil && !device.Tagged && slices.Contains(trust.TrustedUsers, device.LoginName):
 		return decision(events.Trusted, "Tailscale user is allowlisted")
 	case device != nil:
-		return decision(events.UnrecognizedTailnet, "Resolved device and user have no matching allowlist entry")
+		return decision(events.UntrustedTailnet, "Resolved device and user have no matching allowlist entry")
 	case IsTailnetAddress(ip):
 		return decision(events.Unknown, "Could not resolve the tailnet address to a device")
 	default:

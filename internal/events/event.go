@@ -18,10 +18,10 @@ const (
 	SeverityNormal   Severity = "NORMAL"
 	SeverityCritical Severity = "CRITICAL"
 
-	Trusted             TrustClassification = "TRUSTED"
-	UnrecognizedTailnet TrustClassification = "UNRECOGNIZED_TAILNET"
-	External            TrustClassification = "EXTERNAL"
-	Unknown             TrustClassification = "UNKNOWN"
+	Trusted          TrustClassification = "TRUSTED"
+	UntrustedTailnet TrustClassification = "UNTRUSTED_TAILNET"
+	External         TrustClassification = "EXTERNAL"
+	Unknown          TrustClassification = "UNKNOWN"
 )
 
 // Session contains the login as observed by the authenticating SSH server.
