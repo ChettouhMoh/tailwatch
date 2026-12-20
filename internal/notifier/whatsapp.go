@@ -92,7 +92,7 @@ func whatsappParameters(event events.Event, format string) []map[string]string {
 		fieldOr(d.username, "Unknown account"),
 		fieldOr(d.sourceIP, "Unknown address"),
 		d.accessMethod,
-		fieldOr(d.classification, "UNKNOWN") + " · " + fieldOr(d.severity, "UNKNOWN"),
+		humanClassification(event.TrustClassification) + " · " + fieldOr(d.severity, "UNKNOWN"),
 		"Unknown time",
 	}
 	if d.timestamp != "" {

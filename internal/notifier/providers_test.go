@@ -340,6 +340,14 @@ func TestUntrustedTailscaleSpecialNotifications(t *testing.T) {
 			t.Errorf("structured_v2 parameter[%d]=%q, want %q", i, parameters[i]["text"], want)
 		}
 	}
+
+	legacyParameters := whatsappParameters(event, "structured")
+	if len(legacyParameters) != 6 {
+		t.Fatalf("structured parameters=%d, want 6", len(legacyParameters))
+	}
+	if got, want := legacyParameters[4]["text"], "Recognized · Not trusted · CRITICAL"; got != want {
+		t.Errorf("structured parameter[4]=%q, want %q", got, want)
+	}
 }
 
 func TestWhatsAppStructuredPayloadAndSafeFallbacks(t *testing.T) {
@@ -363,12 +371,12 @@ func TestWhatsAppStructuredPayloadAndSafeFallbacks(t *testing.T) {
 				},
 				Decision: events.Decision{TrustClassification: events.External, Severity: events.SeverityCritical},
 			},
-			want: []string{"edge", "deploy", "192.0.2.9", "OpenSSH", "EXTERNAL · CRITICAL", "2026-12-14 13:37:00 UTC"},
+			want: []string{"edge", "deploy", "192.0.2.9", "OpenSSH", "External · CRITICAL", "2026-12-14 13:37:00 UTC"},
 		},
 		{
 			name:  "missing fields",
 			event: events.Event{},
-			want:  []string{"Unknown server", "Unknown account", "Unknown address", "Unknown access method", "UNKNOWN · UNKNOWN", "Unknown time"},
+			want:  []string{"Unknown server", "Unknown account", "Unknown address", "Unknown access method", "Unknown · UNKNOWN", "Unknown time"},
 		},
 	}
 	for _, test := range tests {
