@@ -23,7 +23,7 @@
         <label>Implementation<select id="f_ssh_server"><option value="">Any</option><option value="openssh">OpenSSH</option><option value="tailscale">Tailscale SSH</option></select></label>
         <label>Username<input id="f_username" placeholder="Any username"></label>
         <label>Source IP<input id="f_source_ip" placeholder="Any address"></label>
-        <label>Classification<select id="f_classification"><option value="">Any</option><option>TRUSTED</option><option>UNRECOGNIZED_TAILNET</option><option>EXTERNAL</option><option>UNKNOWN</option></select></label>
+        <label>Classification<select id="f_classification"><option value="">Any</option><option value="TRUSTED">Trusted</option><option value="UNTRUSTED_TAILNET">Recognized · Not trusted</option><option value="EXTERNAL">External</option><option value="UNKNOWN">Unknown</option></select></label>
         <label>Severity<select id="f_severity"><option value="">Any</option><option>NORMAL</option><option>CRITICAL</option></select></label>
         <button type="button" class="button button--primary" id="apply_event_filters">Apply filters</button>
       </section>

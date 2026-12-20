@@ -424,6 +424,7 @@ textarea { resize: vertical; min-height: 96px; }
 .events tbody tr[data-id]:hover { background: var(--tw-bg-surface-hover); }
 
 .badge.TRUSTED { color: #6EE7B7; background: rgba(16,185,129,.12); }
+.badge.UNTRUSTED_TAILNET,
 .badge.UNRECOGNIZED_TAILNET { color: #FDE68A; background: rgba(250,204,21,.11); }
 .badge.EXTERNAL { color: #FCA5A5; background: rgba(239,68,68,.11); }
 .badge.UNKNOWN { color: var(--tw-text-secondary); background: rgba(148,163,184,.10); }

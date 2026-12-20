@@ -15,7 +15,15 @@ function esc(s){
 }
 
 function badge(v){
-  return '<span class="badge '+esc(v)+'">'+esc(v)+'</span>';
+  const raw=String(v||'UNKNOWN');
+  const normalized=raw==='UNRECOGNIZED_TAILNET'?'UNTRUSTED_TAILNET':raw;
+  const labels={
+    TRUSTED:'Trusted',
+    UNTRUSTED_TAILNET:'Recognized · Not trusted',
+    EXTERNAL:'External',
+    UNKNOWN:'Unknown'
+  };
+  return '<span class="badge '+esc(normalized)+'">'+esc(labels[normalized]||esc(normalized))+'</span>';
 }
 
 function fmt(ts){
@@ -71,19 +79,29 @@ async function showEvent(id){
   box.innerHTML='<div class="loading-state"><span class="spinner"></span>Loading event…</div>';
   try{
     const e=await api('/api/events/'+encodeURIComponent(id));
+    const classification=e.Classification==='UNRECOGNIZED_TAILNET'?'UNTRUSTED_TAILNET':(e.Classification||'UNKNOWN');
+    const accessMethod=e.SSHServer==='openssh'
+      ?(e.DeviceID?'OpenSSH over Tailscale':'OpenSSH')
+      :(e.SSHServer==='tailscale'?'Tailscale SSH':'—');
+    const deviceID=e.DeviceID||'';
+    const deviceIDValue=deviceID
+      ?'<span class="mono">'+esc(deviceID)+'</span> <button type="button" class="button button--secondary copy-device-id" data-device-id="'+esc(deviceID)+'">Copy</button>'
+      :'—';
     box.innerHTML=
       '<div class="detail-header"><div><p class="eyebrow">Event record</p><h2>'+esc(e.ID)+'</h2></div>'+
       '<button type="button" class="detail-close" aria-label="Close event detail">×</button></div>'+
       '<dl class="detail-grid">'+
       detailRow('Timestamp',fmt(e.TS),true)+
       detailRow('Server',e.Server||'—',true)+
-      detailRow('Implementation',e.SSHServer||'—',false)+
+      detailRow('Access method',accessMethod,false)+
       detailRow('Local account',e.SSHUsername||'—',false)+
       detailRow('Auth method',e.AuthMethod||'—',false)+
       detailRow('Source IP',e.SourceIP||'—',true)+
+      (classification==='UNTRUSTED_TAILNET'?detailRow('Recognition status','Recognized by Tailscale',false)+
+        detailRow('Trust status','Not trusted by Tailwatch',false):'')+
       detailRow('Tailscale identity',e.TailscaleLogin||'—',false)+
       detailRow('Device hostname',e.DeviceHostname||'—',false)+
-      detailRow('Device ID',e.DeviceID||'—',true)+
+      detailRow('Tailscale Device ID',deviceIDValue,true)+
       detailRow('Peer owner',e.PeerLogin||'—',false)+
       detailRow('Classification',badge(e.Classification||'UNKNOWN'),false)+
       detailRow('Severity',badge(e.Severity||'NORMAL'),false)+
@@ -748,6 +766,29 @@ document.addEventListener('DOMContentLoaded',()=>{
   const eventDetail=document.getElementById('event_detail');
   if(eventDetail)eventDetail.addEventListener('click',event=>{
     if(event.target.closest('.detail-close'))closeEvent();
+    const copyButton=event.target.closest('.copy-device-id');
+    if(copyButton){
+      const deviceID=copyButton.dataset.deviceId;
+      if(navigator.clipboard&&window.isSecureContext){
+        navigator.clipboard.writeText(deviceID).then(()=>toast('Tailscale Device ID copied'))
+          .catch(()=>toast('Could not copy Device ID','error'));
+      }else{
+        try{
+          const input=document.createElement('textarea');
+          input.value=deviceID;
+          input.setAttribute('readonly','');
+          input.style.position='fixed';
+          input.style.opacity='0';
+          document.body.appendChild(input);
+          input.select();
+          const copied=document.execCommand('copy');
+          input.remove();
+          toast(copied?'Tailscale Device ID copied':'Could not copy Device ID',copied?'success':'error');
+        }catch(e){
+          toast('Could not copy Device ID','error');
+        }
+      }
+    }
   });
   const trustRoot=document.getElementById('trust_panel_ips');
   if(trustRoot){

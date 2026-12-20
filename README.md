@@ -28,6 +28,8 @@ When Tailscale is installed and a peer can be resolved, Tailwatch enriches OpenS
 
 Allowlisted logins are still recorded and can generate notifications; trust classification does not suppress events. Trusted users, device IDs, and exact IP addresses can be managed in the dashboard. CIDR ranges are not supported.
 
+Tailwatch reports `TRUSTED` only for explicit IP, device-ID, or eligible Tailscale-user allowlist matches. A successfully resolved Tailscale peer with no matching allowlist rule is `UNTRUSTED_TAILNET`; it is not automatically trusted. `UNKNOWN` means resolution or identity consistency was unavailable, and `EXTERNAL` means an unresolved source is outside Tailscale address ranges.
+
 ## Events and notifications
 
 Events, source-specific checkpoints, dashboard settings, and delivery state are stored in SQLite. Journal event insertion, notification delivery rows, and the journal checkpoint are committed together. The audit-file reader has its own checkpoint, independent of the journal checkpoint.
@@ -36,7 +38,7 @@ Enabled notification destinations receive newly recorded events. Delivery state 
 
 - **Webhook** — HTTPS endpoint; Tailwatch sends a JSON event and an idempotency key.
 - **Telegram** — bot token, chat ID, and optional topic ID.
-- **WhatsApp** — Cloud API credentials and an approved message template.
+- **WhatsApp** — Cloud API credentials and an approved message template. Message formats preserve the existing single-message and six-parameter structured contracts; `structured_v2` additionally provides the full Tailscale Device ID as parameter seven. The selected format must match the approved template placeholders.
 
 Provider secrets, including webhook URLs, are encrypted in SQLite with the service's master key and are not returned by the dashboard API. `notification.provider: "stdout"` in the JSON configuration means no remote destination; service diagnostics remain in systemd logs and login events remain in SQLite and the dashboard.
 

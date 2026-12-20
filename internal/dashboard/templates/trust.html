@@ -42,16 +42,17 @@
         <section class="trust-panel" id="trust_panel_tailscale" role="tabpanel" aria-labelledby="trust_tab_tailscale" hidden>
           <div class="trust-panel__intro">
             <h3>Tailscale identities</h3>
-            <p>User and device matching requires successful Tailscale identity resolution. These rules can coexist with IP-based trust.</p>
+            <p>User and device matching requires successful Tailscale identity resolution. Tailscale network membership is not equivalent to Tailwatch authorization.</p>
+            <p>A device can be recognized by Tailscale while remaining untrusted by Tailwatch. Trusting a peer does not suppress SSH events or notifications.</p>
           </div>
           <div class="form-grid form-grid--trust">
             <section class="trust-list-section" aria-labelledby="trust_users_heading">
-              <div><h3 id="trust_users_heading">Trusted Tailscale users</h3><p>Match login or email identity.</p></div>
+              <div><h3 id="trust_users_heading">Trusted Tailscale users</h3><p>Adding a Tailscale user trusts eligible non-tagged devices resolved under that identity. This has a broader effect on eligible devices.</p></div>
               <div class="trust-list" id="trust_user_entries" data-trust-list="users" aria-live="polite"></div>
               <button type="button" class="button button--secondary" id="add_trust_user">Add user</button>
             </section>
             <section class="trust-list-section" aria-labelledby="trust_devices_heading">
-              <div><h3 id="trust_devices_heading">Trusted device IDs</h3><p>Match a resolved Tailscale device ID.</p></div>
+              <div><h3 id="trust_devices_heading">Trusted device IDs</h3><p>Adding a Device ID trusts only that specific resolved machine. This is the narrowest way to authorize one device.</p></div>
               <div class="trust-list" id="trust_device_entries" data-trust-list="devices" aria-live="polite"></div>
               <button type="button" class="button button--secondary" id="add_trust_device">Add device ID</button>
             </section>
