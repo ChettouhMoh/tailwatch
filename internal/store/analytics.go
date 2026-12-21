@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -275,10 +277,13 @@ func PruneAuthenticationAttempts(ctx context.Context, db *sql.DB, before time.Ti
 }
 
 type AuthenticationAttemptFilter struct {
-	Since   time.Time
-	Until   time.Time
-	Outcome string
-	Limit   int
+	Since     time.Time
+	Until     time.Time
+	Outcome   string
+	Category  string
+	Collector string
+	Cursor    string
+	Limit     int
 }
 
 func QueryAuthenticationAttempts(ctx context.Context, db *sql.DB, filter AuthenticationAttemptFilter) ([]AuthenticationAttempt, error) {
@@ -295,6 +300,39 @@ func QueryAuthenticationAttempts(ctx context.Context, db *sql.DB, filter Authent
 		}
 		query += ` AND outcome = ?`
 		args = append(args, filter.Outcome)
+	}
+	if filter.Category != "" {
+		switch filter.Category {
+		case "OPENSSH_DIRECT":
+			query += ` AND outcome='SUCCESS' AND ssh_server='openssh' AND transport='direct'`
+		case "OPENSSH_TAILSCALE":
+			query += ` AND outcome='SUCCESS' AND ssh_server='openssh' AND transport='tailscale'`
+		case "TAILSCALE_SSH":
+			query += ` AND outcome='SUCCESS' AND ssh_server='tailscale'`
+		case "UNKNOWN":
+			query += ` AND outcome='SUCCESS' AND NOT (ssh_server='openssh' AND transport IN ('direct','tailscale')) AND NOT (ssh_server='tailscale')`
+		default:
+			return nil, fmt.Errorf("invalid category")
+		}
+	}
+	if filter.Collector != "" {
+		if len(filter.Collector) > 128 {
+			return nil, fmt.Errorf("invalid collector")
+		}
+		query += ` AND collector = ?`
+		args = append(args, filter.Collector)
+	}
+	if filter.Cursor != "" {
+		parts := strings.SplitN(filter.Cursor, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid cursor")
+		}
+		cursorTS, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || parts[1] == "" {
+			return nil, fmt.Errorf("invalid cursor")
+		}
+		query += ` AND (ts < ? OR (ts = ? AND id < ?))`
+		args = append(args, cursorTS, cursorTS, parts[1])
 	}
 	query += ` ORDER BY ts DESC, id DESC LIMIT ?`
 	args = append(args, filter.Limit)

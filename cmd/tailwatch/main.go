@@ -205,6 +205,13 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
+	if migrationResult, err := app.MigrateLegacyCollectorCheckpoint(ctx, db, cfg.Monitor.Mode); err != nil {
+		return fmt.Errorf("migrate legacy collector checkpoint: %w", err)
+	} else if migrationResult != "legacy-checkpoint-not-found" &&
+		migrationResult != "namespaced-checkpoint-already-migrated" &&
+		migrationResult != "legacy-checkpoint-owner-unknown" {
+		logger.Info("migrated legacy journal checkpoint", "collector_checkpoint", migrationResult)
+	}
 	if cfg.Monitor.EventRetentionDays > 0 {
 		stopRetention := startRetentionMaintenance(ctx, db, cfg.Monitor.EventRetentionDays, logger)
 		defer stopRetention()
@@ -531,6 +538,7 @@ func runBothCollectors(ctx context.Context, db *sql.DB, daemon *app.App, logger 
 	auditSource source.AuditSource) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 3)
+	var auditReader *source.AuditFileReader
 	start := func(name, collectorStatePath, selected string, mode source.Mode, sub source.TailscaleSubSource) {
 		wg.Add(1)
 		go func() {
@@ -548,11 +556,30 @@ func runBothCollectors(ctx context.Context, db *sql.DB, daemon *app.App, logger 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			reader := source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
-			err := reader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) })
+			auditReader = source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
+			recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+				"tailscale_audit_file", "starting", "starting", "")
+			err := auditReader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) })
 			if err != nil && ctx.Err() == nil {
 				logger.Error("SSH collector stopped", "collector", "tailscale", "source", "audit_file", "error", err)
 				errCh <- err
+				return
+			}
+			if err == nil {
+				recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+					"tailscale_audit_file", "success", "running", "")
+				<-auditReader.Done()
+				if ctx.Err() == nil {
+					runtime, lastError := auditReader.RuntimeHealth()
+					if runtime == "error" && lastError != "" {
+						errCh <- fmt.Errorf("audit-file collector stopped: %s", lastError)
+					}
+					recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+						"tailscale_audit_file", "success", runtime, lastError)
+				} else {
+					recordCollectorHealth(context.Background(), db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+						"tailscale_audit_file", "success", "stopped", "")
+				}
 			}
 		}()
 	case source.AuditSourceLegacy:

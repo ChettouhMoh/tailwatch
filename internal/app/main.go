@@ -178,12 +178,12 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 			},
 		)
 	}
-	session, err := s.recordParser.Session(record)
+	session, attempt, err := s.recordParser.Process(record)
 	parserState := s.recordParser.State()
 	s.state.TailscaleInvocationID = parserState.InvocationID
 	s.state.TailscaleSessionLogFormat = parserState.SessionLogFormat
 	s.state.TailscalePendingSessions = parserState.PendingSessions
-	attempt, attemptErr := s.recordParser.AuthenticationAttempt(record)
+	attemptErr := err
 	if attemptErr != nil {
 		s.malformed++
 		s.app.logger.Warn("skipping malformed SSH authentication record", "error", attemptErr, "cursor", record.Cursor)
@@ -433,6 +433,59 @@ func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer
 
 func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath string) (*checkpoint, error) {
 	return loadOrMigrateSQLiteJournalKey(ctx, db, statePath, CheckpointJournal, true)
+}
+
+func MigrateLegacyCollectorCheckpoint(ctx context.Context, db *sql.DB, currentMode string) (string, error) {
+	raw, ok, err := store.GetCheckpoint(ctx, db, CheckpointJournal)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "legacy-checkpoint-not-found", nil
+	}
+	for _, key := range []string{CheckpointOpenSSH, CheckpointTailscale} {
+		if _, exists, err := store.GetCheckpoint(ctx, db, key); err != nil {
+			return "", err
+		} else if exists {
+			return "namespaced-checkpoint-already-migrated", nil
+		}
+	}
+	healthRaw, hasHealth, err := store.GetHealth(ctx, db)
+	if err != nil {
+		return "", err
+	}
+	owner := ""
+	if hasHealth {
+		var health source.Health
+		if json.Unmarshal([]byte(healthRaw), &health) == nil {
+			switch health.Mode {
+			case source.ModeOpenSSH:
+				owner = CheckpointOpenSSH
+			case source.ModeTailscale:
+				owner = CheckpointTailscale
+			}
+		}
+		if owner == "" && currentMode == "openssh" {
+			owner = CheckpointOpenSSH
+		}
+		if owner == "" && currentMode == "tailscale" {
+			owner = CheckpointTailscale
+		}
+	}
+	if owner == "" {
+		return "legacy-checkpoint-owner-unknown", errors.New("legacy journal checkpoint owner could not be determined; migration skipped")
+	}
+	if !json.Valid([]byte(raw)) {
+		return "legacy-checkpoint-invalid", errors.New("legacy journal checkpoint is invalid")
+	}
+	if err := store.PutCheckpoint(ctx, db, owner, raw); err != nil {
+		return "", fmt.Errorf("write migrated collector checkpoint: %w", err)
+	}
+	_, exists, err := store.GetCheckpoint(ctx, db, owner)
+	if err != nil || !exists {
+		return "", errors.New("validate migrated collector checkpoint")
+	}
+	return owner, nil
 }
 
 func loadOrMigrateSQLiteJournalKey(ctx context.Context, db *sql.DB, statePath string, checkpointKind string, allowLegacy bool) (*checkpoint, error) {

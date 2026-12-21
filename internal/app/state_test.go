@@ -75,6 +75,38 @@ func TestFailedDeliverySurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestMigrateLab6OpenSSHCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "tailwatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	legacy := `{"since":123,"cursor":"lab6-cursor","recent":["old"],"tailscale_invocation_id":"inv","tailscale_pending_sessions":{}}`
+	if err := store.PutCheckpoint(ctx, db, CheckpointJournal, legacy); err != nil {
+		t.Fatal(err)
+	}
+	health, _ := json.Marshal(source.Health{Mode: source.ModeOpenSSH})
+	if err := store.PutHealth(ctx, db, string(health)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := MigrateLegacyCollectorCheckpoint(ctx, db, "both")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != CheckpointOpenSSH {
+		t.Fatalf("migrated to %q", result)
+	}
+	raw, ok, err := store.GetCheckpoint(ctx, db, CheckpointOpenSSH)
+	if err != nil || !ok || raw != legacy {
+		t.Fatalf("OpenSSH migration raw=%q ok=%v err=%v", raw, ok, err)
+	}
+	result, err = MigrateLegacyCollectorCheckpoint(ctx, db, "both")
+	if err != nil || result != "namespaced-checkpoint-already-migrated" {
+		t.Fatalf("second migration result=%q err=%v", result, err)
+	}
+}
+
 func TestCorruptCheckpointDoesNotResetCursor(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state")
 	for _, data := range []string{"{", "{}", `{"since":1,"pending":{"cursor":"c1"}}`} {

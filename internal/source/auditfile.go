@@ -78,6 +78,8 @@ type AuditFileReader struct {
 	stopOnce sync.Once
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 func NewAuditFileReader(path string, db *sql.DB, logger *slog.Logger) *AuditFileReader {
@@ -89,6 +91,7 @@ func NewAuditFileReader(path string, db *sql.DB, logger *slog.Logger) *AuditFile
 		db:     db,
 		logger: logger,
 		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 }
 
@@ -166,10 +169,12 @@ func (r *AuditFileReader) Start(ctx context.Context, handle func(Record) error) 
 
 func (r *AuditFileReader) markStartFailure() {
 	r.started = false
+	r.doneOnce.Do(func() { close(r.done) })
 }
 
 func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) {
 	defer r.wg.Done()
+	defer r.doneOnce.Do(func() { close(r.done) })
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -598,6 +603,14 @@ func (r *AuditFileReader) Stop() {
 		}
 		r.setRuntimeState("stopped", "")
 	})
+	r.wg.Wait()
+}
+
+func (r *AuditFileReader) Done() <-chan struct{} {
+	return r.done
+}
+
+func (r *AuditFileReader) Wait() {
 	r.wg.Wait()
 }
 

@@ -43,6 +43,23 @@ func authenticationID(collector, cursor, raw string, host, micros string) string
 	return fmt.Sprintf("%s-auth-%x", collector, sha256.Sum256([]byte(key)))
 }
 
+func tailscaleMessage(r Record) string {
+	var msg string
+	if len(r.Message) == 0 {
+		return ""
+	}
+	switch r.Message[0] {
+	case '"':
+		_ = json.Unmarshal(r.Message, &msg)
+	case '[':
+		var data []byte
+		if json.Unmarshal(r.Message, &data) == nil {
+			msg = string(data)
+		}
+	}
+	return strings.TrimPrefix(msg, "ssh: ")
+}
+
 func (r Record) AuthenticationAttempt() (*AuthenticationAttempt, error) {
 	var msg string
 	if len(r.Message) == 0 {

@@ -71,6 +71,32 @@ func (p *SessionParser) AuthenticationAttempt(r Record) (*AuthenticationAttempt,
 	return r.AuthenticationAttempt()
 }
 
+func (p *SessionParser) Process(r Record) (*events.Session, *AuthenticationAttempt, error) {
+	session, err := p.Session(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	attempt, err := r.AuthenticationAttempt()
+	if err != nil {
+		return session, nil, err
+	}
+	if attempt != nil && r.Unit == "tailscaled.service" && r.Command == "tailscaled" {
+		msg := tailscaleMessage(r)
+		if header := sessionPrefix.FindStringSubmatch(msg); header != nil {
+			detail := header[2]
+			if strings.HasPrefix(detail, "access denied") || strings.HasPrefix(detail, "access rejected") {
+				if start, ok := p.state.PendingSessions[header[1]]; ok {
+					attempt.Username = start.SSHUsername
+					attempt.SourceIP = start.SourceIP
+					attempt.TailscaleLogin = start.TailscaleUserIdentity
+					delete(p.state.PendingSessions, header[1])
+				}
+			}
+		}
+	}
+	return session, attempt, nil
+}
+
 func (r Record) Session() (*events.Session, error) {
 	return NewSessionParser(SessionParserState{}).Session(r)
 }
@@ -184,7 +210,6 @@ func (p *SessionParser) tailscaleSession(msg string) (*events.Session, error) {
 		}
 		login, account = fields[1], fields[2]
 	case strings.HasPrefix(detail, "access denied"), strings.HasPrefix(detail, "access rejected"):
-		delete(p.state.PendingSessions, header[1])
 		return nil, nil
 	default:
 		return nil, nil

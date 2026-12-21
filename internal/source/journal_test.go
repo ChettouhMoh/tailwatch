@@ -99,6 +99,25 @@ func TestOpenSSHAuthenticationFailureAttempt(t *testing.T) {
 	}
 }
 
+func TestTailscaleDenialPreservesStartAttribution(t *testing.T) {
+	parser := NewSessionParser(SessionParserState{})
+	startMsg, _ := json.Marshal(`ssh-session(sess-denied): handling new SSH connection from alice@example.com (100.100.12.5) to ssh-user "deploy"`)
+	denialMsg, _ := json.Marshal(`ssh-session(sess-denied): access denied`)
+	startRecord := Record{Cursor: "start", Unit: "tailscaled.service", Command: "tailscaled", Host: "server", Micros: "1768468800123456", Message: startMsg}
+	denialRecord := Record{Cursor: "denied", Unit: "tailscaled.service", Command: "tailscaled", Host: "server", Micros: "1768468801123456", Message: denialMsg}
+	if session, attempt, err := parser.Process(startRecord); err != nil || session != nil || attempt != nil {
+		t.Fatalf("start record unexpectedly emitted session=%+v attempt=%+v err=%v", session, attempt, err)
+	}
+	session, attempt, err := parser.Process(denialRecord)
+	if err != nil || session != nil {
+		t.Fatalf("denial returned session=%+v err=%v", session, err)
+	}
+	if attempt == nil || attempt.Outcome != "DENIED" || attempt.Username != "deploy" ||
+		attempt.SourceIP.String() != "100.100.12.5" || attempt.TailscaleLogin != "alice@example.com" {
+		t.Fatalf("denial attribution lost: %+v", attempt)
+	}
+}
+
 func TestTailscaleSessionParserRejectsIncompleteConnection(t *testing.T) {
 	parser := NewSessionParser(SessionParserState{})
 	for _, message := range []string{

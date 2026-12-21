@@ -63,3 +63,11 @@ func (r *AuditFileReader) Stop() {
 func (r *AuditFileReader) RuntimeHealth() (string, string) {
 	return "unavailable", "audit file reader not supported on Windows"
 }
+
+func (r *AuditFileReader) Done() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+func (r *AuditFileReader) Wait() {}
