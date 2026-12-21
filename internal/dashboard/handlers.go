@@ -187,6 +187,7 @@ func (s *Server) apiMonitoringAttempts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		since = parsed
+		since = time.Unix(since.Unix(), 0).UTC()
 	}
 	if to := r.URL.Query().Get("to"); to != "" {
 		parsed, parseErr := time.Parse(time.RFC3339, to)
@@ -195,9 +196,14 @@ func (s *Server) apiMonitoringAttempts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		until = parsed
+		until = time.Unix(until.Unix(), 0).UTC()
 	}
 	if since.After(until) {
 		writeError(w, http.StatusBadRequest, "from must not be after to")
+		return
+	}
+	if until.Sub(since) > 30*24*time.Hour {
+		writeError(w, http.StatusBadRequest, "requested interval exceeds 30 days")
 		return
 	}
 	limit, err := parseInt(r.URL.Query().Get("limit"))
@@ -210,14 +216,15 @@ func (s *Server) apiMonitoringAttempts(w http.ResponseWriter, r *http.Request) {
 	attempts, err := store.QueryAuthenticationAttempts(r.Context(), s.db, store.AuthenticationAttemptFilter{
 		Since: since, Until: until, Outcome: r.URL.Query().Get("outcome"),
 		Category: r.URL.Query().Get("category"), Collector: r.URL.Query().Get("collector"),
-		Cursor: r.URL.Query().Get("cursor"), Limit: limit,
+		Cursor: r.URL.Query().Get("cursor"), Limit: limit + 1,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	nextCursor := ""
-	if len(attempts) == limit {
+	if len(attempts) > limit {
+		attempts = attempts[:limit]
 		last := attempts[len(attempts)-1]
 		nextCursor = fmt.Sprintf("%d:%s", last.TS.Unix(), last.ID)
 	}

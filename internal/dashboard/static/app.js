@@ -179,10 +179,20 @@ function healthRow(label,value,mono){
 let monitoringHasData=false;
 let authAnalyticsRequest=0;
 let authAttemptsRequest=0;
+let authAttemptsState=null;
+let authAttemptsLoadingOlder=false;
 
 async function loadAuthAttempts(button){
   if(!button)return;
   const request=++authAttemptsRequest;
+  const selection={
+    from:button.dataset.from,
+    to:button.dataset.to,
+    category:button.dataset.category||'',
+    outcome:button.dataset.outcome||''
+  };
+  authAttemptsState={selection,cursor:'',records:[],ids:new Set(),nextCursor:''};
+  authAttemptsLoadingOlder=false;
   const root=document.getElementById('auth_attempt_results');
   const context=document.getElementById('auth_attempt_context');
   const params=new URLSearchParams({from:button.dataset.from,to:button.dataset.to,limit:'50'});
@@ -201,7 +211,20 @@ async function loadAuthAttempts(button){
       root.innerHTML='<p class="monitoring-empty muted">No authentication attempts match this selection.</p>';
       return;
     }
-    root.innerHTML='<div class="auth-attempt-list">'+data.attempts.map(a=>{
+    authAttemptsState.records=data.attempts;
+    data.attempts.forEach(a=>authAttemptsState.ids.add(a.id));
+    authAttemptsState.nextCursor=data.next_cursor||'';
+    renderAuthAttempts(root);
+  }catch(e){
+    if(request===authAttemptsRequest&&root)root.innerHTML='<p class="monitoring-empty bad">'+esc(e.message)+'</p>';
+  }
+}
+
+function renderAuthAttempts(root){
+  if(!authAttemptsState)return;
+  const records=authAttemptsState.records;
+  root.innerHTML='<p class="auth-attempt-count">'+records.length+' record'+(records.length===1?'':'s')+' displayed</p>'+
+    '<div class="auth-attempt-list">'+records.map(a=>{
       const fields=[
         ['Time',fmt(a.ts)],['Outcome',a.outcome],['Username',a.username||'Unknown'],
         ['Source IP',a.source_ip||'Unknown'],['Implementation',a.ssh_server||'Unknown'],
@@ -209,9 +232,34 @@ async function loadAuthAttempts(button){
         ['Collector',a.collector||'Unknown'],['Reason',a.reason||'No reason supplied']
       ];
       return '<article class="auth-attempt-row">'+fields.map(f=>'<div><span>'+esc(f[0])+'</span><strong>'+esc(f[1])+'</strong></div>').join('')+'</article>';
-    }).join('')+'</div>';
+    }).join('')+'</div>'+
+    (authAttemptsState.nextCursor?'<button type="button" class="button button--secondary" id="auth_load_older">Load older</button>':
+      '<p class="auth-attempt-end muted">End of results</p>');
+}
+
+async function loadOlderAuthAttempts(){
+  if(!authAttemptsState||authAttemptsLoadingOlder||!authAttemptsState.nextCursor)return;
+  authAttemptsLoadingOlder=true;
+  const request=authAttemptsRequest;
+  const button=document.getElementById('auth_load_older');
+  if(button){button.disabled=true;button.textContent='Loading…'}
+  const s=authAttemptsState.selection;
+  const params=new URLSearchParams({from:s.from,to:s.to,limit:'50',cursor:authAttemptsState.nextCursor});
+  if(s.category)params.set('category',s.category);
+  if(s.outcome)params.set('outcome',s.outcome);
+  try{
+    const data=await api('/api/monitoring/attempts?'+params.toString());
+    if(request!==authAttemptsRequest||!authAttemptsState)return;
+    (data.attempts||[]).forEach(a=>{
+      if(!authAttemptsState.ids.has(a.id)){authAttemptsState.ids.add(a.id);authAttemptsState.records.push(a)}
+    });
+    authAttemptsState.nextCursor=data.next_cursor||'';
+    const root=document.getElementById('auth_attempt_results');
+    if(root)renderAuthAttempts(root);
   }catch(e){
-    if(request===authAttemptsRequest&&root)root.innerHTML='<p class="monitoring-empty bad">'+esc(e.message)+'</p>';
+    if(request===authAttemptsRequest){toast(e.message,'error')}
+  }finally{
+    authAttemptsLoadingOlder=false;
   }
 }
 
@@ -259,11 +307,8 @@ function renderAuthAnalyticsChart(buckets){
     const segment=(count)=>total?Math.round((count/total)*height):0;
     const label=fmt(b.start);
     const tooltip=label+': '+direct+' direct OpenSSH, '+tailscaleOpen+' OpenSSH over Tailscale, '+tailscale+' Tailscale SSH, '+unknown+' unknown transport, '+unsuccessful+' failed or denied';
-    const start=new Date(b.start);
-    const range=document.getElementById('auth_analytics_range');
-    const rangeValue=range?range.value:'24h';
-    const bucketSeconds=rangeValue==='1h'?300:(rangeValue==='24h'?3600:86400);
-    const end=new Date(start.getTime()+bucketSeconds*1000);
+    const start=new Date(b.from||b.start);
+    const end=new Date(b.to||b.from||b.start);
     const segmentButton=(count,cls,category,outcome)=>count?'<button type="button" class="auth-chart-segment '+cls+'" style="height:'+segment(count)+'px" data-from="'+esc(start.toISOString())+'" data-to="'+esc(end.toISOString())+'" data-category="'+esc(category||'')+'" data-outcome="'+esc(outcome||'')+'" aria-label="'+esc(label+': '+count+' '+(category||outcome||'authentication attempts'))+'"></button>':'';
     return '<div class="auth-chart-column" aria-label="'+esc(tooltip)+'" title="'+esc(tooltip)+'">'+
       '<div class="auth-chart-stack" style="height:'+height+'px">'+
@@ -849,16 +894,29 @@ document.addEventListener('DOMContentLoaded',()=>{
     const refresh=document.getElementById('monitoring_refresh');
     if(refresh)refresh.addEventListener('click',loadMonitoring);
     const range=document.getElementById('auth_analytics_range');
-    if(range)range.addEventListener('change',loadAuthAnalytics);
+    if(range)range.addEventListener('change',()=>{
+      authAttemptsRequest++;
+      authAttemptsState=null;
+      const context=document.getElementById('auth_attempt_context');
+      const root=document.getElementById('auth_attempt_results');
+      if(context)context.hidden=true;
+      if(root)root.innerHTML='';
+      loadAuthAnalytics();
+    });
     const chart=document.getElementById('auth_analytics_chart');
     if(chart)chart.addEventListener('click',event=>{
       const segment=event.target.closest('.auth-chart-segment');
       if(segment)loadAuthAttempts(segment);
     });
+    const results=document.getElementById('auth_attempt_results');
+    if(results)results.addEventListener('click',event=>{
+      if(event.target.closest('#auth_load_older'))loadOlderAuthAttempts();
+    });
     const context=document.getElementById('auth_attempt_context');
     if(context)context.addEventListener('click',event=>{
       if(event.target.closest('#clear_auth_attempts')){
         authAttemptsRequest++;
+        authAttemptsState=null;
         context.hidden=true;
         const root=document.getElementById('auth_attempt_results');
         if(root)root.innerHTML='';
