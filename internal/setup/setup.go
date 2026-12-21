@@ -307,7 +307,8 @@ func promptMode(r *bufio.Reader, s Streams, h source.Health) (string, error) {
 	fmt.Fprintln(s.Out, "  1. Standard OpenSSH")
 	fmt.Fprintln(s.Out, "  2. OpenSSH over Tailscale")
 	fmt.Fprintln(s.Out, "  3. Tailscale SSH")
-	choice, err := prompt(r, s, "\nSelection [1-3]: ")
+	fmt.Fprintln(s.Out, "  4. Both OpenSSH and Tailscale SSH")
+	choice, err := prompt(r, s, "\nSelection [1-4]: ")
 	if err != nil {
 		return "", err
 	}
@@ -319,6 +320,11 @@ func promptMode(r *bufio.Reader, s Streams, h source.Health) (string, error) {
 			return "", errors.New("Tailscale SSH selected but Tailscale is not installed")
 		}
 		return "tailscale", nil
+	case "4":
+		if !h.TailscaleInstalled {
+			return "", errors.New("both SSH collectors selected but Tailscale is not installed")
+		}
+		return "both", nil
 	default:
 		return "", fmt.Errorf("invalid selection %q", choice)
 	}

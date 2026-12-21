@@ -244,6 +244,10 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 
 	// Select and start the appropriate collector based on the detected source
 	switch {
+	case cfg.Monitor.Mode == "both":
+		_, tailscaleSub, _ := source.Detect(ctx, source.ModeTailscale, cfg.Tailscale.Binary)
+		logger.Info("starting concurrent OpenSSH and Tailscale SSH collectors")
+		return runBothJournalCollectors(ctx, db, daemon, logger, cfg, statePath, stderr, tailscaleSub)
 	case mode == source.ModeTailscale && auditSource == source.AuditSourceFile:
 		// Tailscale SSH with audit file source - start AuditFileReader only
 		logger.Info("starting audit file reader", "path", "/var/log/audit/audit.log")
@@ -450,6 +454,42 @@ func runJournalCollector(ctx context.Context, db *sql.DB, daemon *app.App, logge
 		return fmt.Errorf("%s collector stopped: %w", selected, err)
 	}
 	return nil
+}
+
+func runBothJournalCollectors(ctx context.Context, db *sql.DB, daemon *app.App, logger *slog.Logger,
+	cfg *config.Config, statePath string, stderr io.Writer, tailscaleSub source.TailscaleSubSource) error {
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	start := func(name, collectorStatePath, selected string, mode source.Mode, sub source.TailscaleSubSource) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := runJournalCollector(ctx, db, daemon, logger, cfg, collectorStatePath, stderr, mode, sub, selected)
+			if err != nil && ctx.Err() == nil {
+				logger.Error("SSH collector stopped", "collector", name, "error", err)
+				errCh <- err
+			}
+		}()
+	}
+	start("openssh", statePath+".openssh", "openssh_journal", source.ModeOpenSSH, source.SubAudit)
+	start("tailscale", statePath+".tailscale", "tailscale_journal", source.ModeTailscale, tailscaleSub)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			<-done
+			return ctx.Err()
+		case err := <-errCh:
+			logger.Error("independent collector failure", "error", err)
+		case <-done:
+			return nil
+		}
+	}
 }
 
 func collectorTerminalState(ctx context.Context, started bool, err error) (startup, runtime, lastError string, terminalErr error) {

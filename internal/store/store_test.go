@@ -39,10 +39,10 @@ func TestMigrationsAndVersion(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 5 {
-		t.Fatalf("expected schema version 5, got %d", v)
+	if v != 6 {
+		t.Fatalf("expected schema version 6, got %d", v)
 	}
-	for _, table := range []string{"notification_destinations", "notification_deliveries"} {
+	for _, table := range []string{"notification_destinations", "notification_deliveries", "authentication_attempts"} {
 		var count int
 		if err := db.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count); err != nil {
@@ -324,6 +324,40 @@ func TestPrune(t *testing.T) {
 	n, err := PruneEvents(ctx, db, time.Now().Add(-48*time.Hour))
 	if err != nil || n != 1 {
 		t.Fatalf("pruned=%d err=%v", n, err)
+	}
+}
+
+func TestAuthenticationAnalyticsAndPruning(t *testing.T) {
+	ctx, db := newTestDB(t)
+	now := time.Now().UTC().Truncate(time.Hour)
+	attempts := []AuthenticationAttempt{
+		{ID: "success-direct", TS: now, Server: "server", SSHServer: "openssh", Transport: "direct", Outcome: "SUCCESS"},
+		{ID: "success-tailscale", TS: now.Add(-time.Minute), Server: "server", SSHServer: "openssh", Transport: "tailscale", Outcome: "SUCCESS"},
+		{ID: "failed", TS: now.Add(-2 * time.Minute), Server: "server", SSHServer: "openssh", Transport: "direct", Outcome: "FAILED"},
+		{ID: "denied", TS: now.Add(-3 * time.Minute), Server: "server", SSHServer: "tailscale", Transport: "tailscale", Outcome: "DENIED"},
+		{ID: "old", TS: now.Add(-72 * time.Hour), Server: "server", SSHServer: "openssh", Transport: "direct", Outcome: "FAILED"},
+	}
+	for _, attempt := range attempts {
+		inserted, err := AppendAuthenticationAttempt(ctx, db, attempt)
+		if err != nil || !inserted {
+			t.Fatalf("append attempt=%+v inserted=%v err=%v", attempt, inserted, err)
+		}
+		inserted, err = AppendAuthenticationAttempt(ctx, db, attempt)
+		if err != nil || inserted {
+			t.Fatalf("duplicate attempt=%+v inserted=%v err=%v", attempt, inserted, err)
+		}
+	}
+	result, err := QueryAuthenticationAnalytics(ctx, db, "24h", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Total != 4 || result.Successful != 2 || result.Failed != 1 || result.Denied != 1 ||
+		result.Categories["OPENSSH_DIRECT"] != 1 || result.Categories["OPENSSH_TAILSCALE"] != 1 {
+		t.Fatalf("unexpected analytics: %+v", result)
+	}
+	n, err := PruneAuthenticationAttempts(ctx, db, now.Add(-30*time.Minute))
+	if err != nil || n != 1 {
+		t.Fatalf("pruned analytics=%d err=%v", n, err)
 	}
 }
 

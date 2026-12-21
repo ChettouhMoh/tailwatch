@@ -62,10 +62,11 @@ var (
 )
 
 type MonitorConfig struct {
-	IdentityCacheSeconds int64  `json:"identity_cache_seconds"`
-	Mode                 string `json:"mode"`                 // openssh | tailscale
-	EventRetentionDays   int    `json:"event_retention_days"` // 0 disables pruning
-	AuditFile            string `json:"audit_file,omitempty"` // optional auditd log path
+	IdentityCacheSeconds     int64  `json:"identity_cache_seconds"`
+	Mode                     string `json:"mode"`                 // openssh | tailscale | both
+	EventRetentionDays       int    `json:"event_retention_days"` // 0 disables pruning
+	AuditFile                string `json:"audit_file,omitempty"` // optional auditd log path
+	TerminalRecordingEnabled bool   `json:"terminal_recording_enabled,omitempty"`
 }
 
 // DashboardConfig controls the embedded web dashboard binding. It is independent
@@ -186,7 +187,7 @@ func (c *Config) Validate() error {
 	switch c.Monitor.Mode {
 	case "", "openssh":
 		c.Monitor.Mode = "openssh"
-	case "tailscale":
+	case "tailscale", "both":
 	default:
 		return fmt.Errorf("unknown monitor mode %q", c.Monitor.Mode)
 	}

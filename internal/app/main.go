@@ -88,6 +88,35 @@ func (a *App) event(ctx context.Context, session events.Session) (events.Event, 
 	return event, nil
 }
 
+func authenticationAttemptForEvent(event events.Event) store.AuthenticationAttempt {
+	transport := "unknown"
+	switch event.SSHServer {
+	case events.OpenSSH:
+		if event.TailscaleDeviceID != "" || event.PeerLogin != "" {
+			transport = "tailscale"
+		} else {
+			transport = "direct"
+		}
+	case events.TailscaleSSH:
+		transport = "tailscale"
+	}
+	return store.AuthenticationAttempt{
+		ID: event.ID, TS: event.Timestamp, Server: event.Server,
+		SSHServer: string(event.SSHServer), Transport: transport,
+		Outcome: "SUCCESS", Username: event.SSHUsername,
+		SourceIP: func() string {
+			if event.SourceIP.IsValid() {
+				return event.SourceIP.String()
+			}
+			return ""
+		}(),
+		AuthMethod: event.AuthMethod, TailscaleLogin: event.TailscaleUserIdentity,
+		DeviceHostname: event.DeviceHostname, DeviceID: event.TailscaleDeviceID,
+		Collector: string(event.SSHServer),
+		Reason:    event.Reason,
+	}
+}
+
 // finishPending advances the cursor after the event has been persisted to the outbox.
 // For replay mode (no persist), it sends directly to the notify function for local output.
 // For live mode, the DeliveryWorker handles remote delivery via the outbox.
@@ -141,6 +170,27 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 	s.state.TailscaleInvocationID = parserState.InvocationID
 	s.state.TailscaleSessionLogFormat = parserState.SessionLogFormat
 	s.state.TailscalePendingSessions = parserState.PendingSessions
+	attempt, attemptErr := s.recordParser.AuthenticationAttempt(record)
+	if attemptErr != nil {
+		s.malformed++
+		s.app.logger.Warn("skipping malformed SSH authentication record", "error", attemptErr, "cursor", record.Cursor)
+	}
+	if attempt != nil && s.app.db != nil {
+		stored, err := store.AppendAuthenticationAttempt(ctx, s.app.db, store.AuthenticationAttempt{
+			ID: attempt.ID, TS: attempt.Timestamp, Server: attempt.Server,
+			SSHServer: string(attempt.SSHServer), Transport: attempt.Transport,
+			Outcome: attempt.Outcome, Username: attempt.Username,
+			SourceIP: attempt.SourceIP.String(), AuthMethod: attempt.AuthMethod,
+			TailscaleLogin: attempt.TailscaleLogin, Reason: attempt.Reason,
+			Collector: attempt.Collector, Raw: attempt.Raw,
+		})
+		if err != nil {
+			return fmt.Errorf("persist authentication attempt: %w", err)
+		}
+		if stored {
+			s.app.logger.Debug("recorded SSH authentication attempt", "attempt", attempt.ID, "outcome", attempt.Outcome)
+		}
+	}
 	if err != nil {
 		s.malformed++
 		s.app.logger.Warn("skipping malformed SSH login record", "error", err, "cursor", record.Cursor)
@@ -188,6 +238,9 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 		}); err != nil {
 			return fmt.Errorf("append event: %w", err)
 		}
+		if _, err := store.AppendAuthenticationAttempt(ctx, s.app.db, authenticationAttemptForEvent(event)); err != nil {
+			return fmt.Errorf("append successful authentication analytics: %w", err)
+		}
 		s.state.Cursor = next.Cursor
 		s.state.Recent = next.Recent
 		s.state.Pending = nil
@@ -221,6 +274,20 @@ func (a *App) Replay(ctx context.Context, reader io.Reader) error {
 // handleRecord processes a single source record and persists the resulting event.
 // This is used by both journal and audit file collectors.
 func (a *App) HandleRecord(ctx context.Context, record source.Record) error {
+	attempt, attemptErr := record.AuthenticationAttempt()
+	if attemptErr == nil && attempt != nil && a.db != nil {
+		_, err := store.AppendAuthenticationAttempt(ctx, a.db, store.AuthenticationAttempt{
+			ID: attempt.ID, TS: attempt.Timestamp, Server: attempt.Server,
+			SSHServer: string(attempt.SSHServer), Transport: attempt.Transport,
+			Outcome: attempt.Outcome, Username: attempt.Username,
+			SourceIP: attempt.SourceIP.String(), AuthMethod: attempt.AuthMethod,
+			TailscaleLogin: attempt.TailscaleLogin, Reason: attempt.Reason,
+			Collector: attempt.Collector, Raw: attempt.Raw,
+		})
+		if err != nil {
+			return fmt.Errorf("persist authentication attempt: %w", err)
+		}
+	}
 	session, err := record.Session()
 	if err != nil {
 		a.logger.Warn("skipping malformed SSH login record", "error", err, "cursor", record.Cursor)
@@ -238,6 +305,9 @@ func (a *App) HandleRecord(ctx context.Context, record source.Record) error {
 		ev := store.FromEvent(event)
 		if _, err := store.Append(ctx, a.db, store.AppendTx{Event: ev}); err != nil {
 			return fmt.Errorf("append event: %w", err)
+		}
+		if _, err := store.AppendAuthenticationAttempt(ctx, a.db, authenticationAttemptForEvent(event)); err != nil {
+			return fmt.Errorf("append successful authentication analytics: %w", err)
 		}
 	}
 	// For live mode, the DeliveryWorker handles remote delivery via the outbox.

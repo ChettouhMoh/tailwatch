@@ -25,6 +25,7 @@ var migrations = []migration{
 	{version: 3, stmt: schemaV3},
 	{version: 4, stmt: schemaV4},
 	{version: 5, stmt: schemaV5},
+	{version: 6, stmt: schemaV6},
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies any
@@ -196,6 +197,29 @@ CREATE INDEX idx_notification_deliveries_pending
 	ON notification_deliveries(state, next_attempt_at, claim_until, id);
 CREATE INDEX idx_notification_deliveries_destination
 	ON notification_deliveries(destination_id, state, updated_at);
+`
+
+const schemaV6 = `
+CREATE TABLE IF NOT EXISTS authentication_attempts (
+	id              TEXT PRIMARY KEY,
+	ts              INTEGER NOT NULL,
+	server          TEXT NOT NULL,
+	ssh_server      TEXT NOT NULL,
+	transport       TEXT NOT NULL,
+	outcome         TEXT NOT NULL CHECK (outcome IN ('SUCCESS','FAILED','DENIED')),
+	username        TEXT NOT NULL DEFAULT '',
+	source_ip       TEXT NOT NULL DEFAULT '',
+	auth_method     TEXT NOT NULL DEFAULT '',
+	tailscale_login TEXT NOT NULL DEFAULT '',
+	device_hostname TEXT NOT NULL DEFAULT '',
+	device_id       TEXT NOT NULL DEFAULT '',
+	reason          TEXT NOT NULL DEFAULT '',
+	collector       TEXT NOT NULL DEFAULT '',
+	raw             TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_auth_attempts_ts ON authentication_attempts(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_attempts_outcome_ts ON authentication_attempts(outcome, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_attempts_category_ts ON authentication_attempts(ssh_server, transport, ts DESC);
 `
 
 // ErrNoAdmin indicates the dashboard administrator has not been created yet.

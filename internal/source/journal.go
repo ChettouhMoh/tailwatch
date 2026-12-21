@@ -67,6 +67,10 @@ func (p *SessionParser) State() SessionParserState {
 	}
 }
 
+func (p *SessionParser) AuthenticationAttempt(r Record) (*AuthenticationAttempt, error) {
+	return r.AuthenticationAttempt()
+}
+
 func (r Record) Session() (*events.Session, error) {
 	return NewSessionParser(SessionParserState{}).Session(r)
 }

@@ -14,12 +14,28 @@ func TestLoadConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
+
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if cfg.TrustedIPs[0].String() != "100.100.1.2" || cfg.Notification.WebhookURL != os.Getenv("TAILWATCH_WEBHOOK_URL") {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestLoadAcceptsBothMonitorMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"notification":{"provider":"stdout"},"monitor":{"mode":"both","terminal_recording_enabled":false}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Monitor.Mode != "both" || cfg.Monitor.TerminalRecordingEnabled {
+		t.Fatalf("unexpected monitor config: %+v", cfg.Monitor)
 	}
 }
 

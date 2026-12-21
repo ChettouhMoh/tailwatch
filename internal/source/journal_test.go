@@ -69,6 +69,36 @@ func TestTailscaleSessionParserUsesSuccessfulGrantAndSuppressesDiagnostic(t *tes
 	}
 }
 
+func TestOpenSSHAuthenticationFailureAttempt(t *testing.T) {
+	for _, message := range []string{
+		"Failed password for deploy from 203.0.113.7 port 49152 ssh2",
+		"Failed publickey for invalid user ops from 100.100.12.6 port 50700 ssh2",
+		"Failed keyboard-interactive/pam for ops from 100.100.12.6 port 50700 ssh2",
+	} {
+		data, _ := json.Marshal(message)
+		attempt, err := (Record{
+			Cursor: "cursor-failed", Unit: "ssh.service", Command: "sshd",
+			UID: "0", Host: "server", Micros: "1768468800123456", Message: data,
+		}).AuthenticationAttempt()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == nil || attempt.Outcome != "FAILED" || attempt.SourceIP.IsValid() == false {
+			t.Fatalf("message %q produced %+v", message, attempt)
+		}
+	}
+	for _, message := range []string{"Connection closed", "Disconnected from 203.0.113.7 port 1234", "Invalid user ops"} {
+		data, _ := json.Marshal(message)
+		attempt, err := (Record{
+			Cursor: "cursor-ignore", Unit: "ssh.service", Command: "sshd",
+			UID: "0", Host: "server", Micros: "1768468800123456", Message: data,
+		}).AuthenticationAttempt()
+		if err != nil || attempt != nil {
+			t.Fatalf("non-authentication message %q produced %+v", message, attempt)
+		}
+	}
+}
+
 func TestTailscaleSessionParserRejectsIncompleteConnection(t *testing.T) {
 	parser := NewSessionParser(SessionParserState{})
 	for _, message := range []string{
