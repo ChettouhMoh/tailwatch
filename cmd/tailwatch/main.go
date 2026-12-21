@@ -568,6 +568,20 @@ func runBothCollectors(ctx context.Context, db *sql.DB, daemon *app.App, logger 
 			if err == nil {
 				recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
 					"tailscale_audit_file", "success", "running", "")
+				go func() {
+					for {
+						select {
+						case update := <-auditReader.HealthUpdates():
+							runtime := update.State
+							recordCollectorHealth(ctx, db, cfg.Tailscale.Binary, cfg.Monitor.Mode,
+								"tailscale_audit_file", "success", runtime, update.Error)
+						case <-auditReader.Done():
+							return
+						case <-ctx.Done():
+							return
+						}
+					}
+				}()
 				<-auditReader.Done()
 				if ctx.Err() == nil {
 					runtime, lastError := auditReader.RuntimeHealth()

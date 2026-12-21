@@ -71,3 +71,9 @@ func (r *AuditFileReader) Done() <-chan struct{} {
 }
 
 func (r *AuditFileReader) Wait() {}
+
+func (r *AuditFileReader) HealthUpdates() <-chan AuditFileHealthUpdate {
+	ch := make(chan AuditFileHealthUpdate)
+	close(ch)
+	return ch
+}

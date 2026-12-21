@@ -74,12 +74,13 @@ type AuditFileReader struct {
 	runtimeState string
 	lastError    string
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	done     chan struct{}
-	doneOnce sync.Once
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	done          chan struct{}
+	doneOnce      sync.Once
+	healthUpdates chan AuditFileHealthUpdate
 }
 
 func NewAuditFileReader(path string, db *sql.DB, logger *slog.Logger) *AuditFileReader {
@@ -87,11 +88,12 @@ func NewAuditFileReader(path string, db *sql.DB, logger *slog.Logger) *AuditFile
 		logger = slog.Default()
 	}
 	return &AuditFileReader{
-		path:   path,
-		db:     db,
-		logger: logger,
-		stopCh: make(chan struct{}),
-		done:   make(chan struct{}),
+		path:          path,
+		db:            db,
+		logger:        logger,
+		stopCh:        make(chan struct{}),
+		done:          make(chan struct{}),
+		healthUpdates: make(chan AuditFileHealthUpdate, 8),
 	}
 }
 
@@ -188,7 +190,7 @@ func (r *AuditFileReader) run(ctx context.Context, handle func(Record) error) {
 		case <-ticker.C:
 			if err := r.readNewLines(ctx, handle); err != nil {
 				r.logger.Error("read audit file", "error", err)
-				r.setRuntimeState("error", err.Error())
+				r.setRuntimeState("degraded", err.Error())
 			} else {
 				r.setRuntimeState("running", "")
 			}
@@ -576,6 +578,24 @@ func (r *AuditFileReader) setRuntimeState(state, lastError string) {
 	r.runtimeState = state
 	r.lastError = lastError
 	r.runtimeMu.Unlock()
+	if r.healthUpdates != nil {
+		select {
+		case r.healthUpdates <- AuditFileHealthUpdate{State: state, Error: lastError}:
+		default:
+			select {
+			case <-r.healthUpdates:
+			default:
+			}
+			select {
+			case r.healthUpdates <- AuditFileHealthUpdate{State: state, Error: lastError}:
+			default:
+			}
+		}
+	}
+}
+
+func (r *AuditFileReader) HealthUpdates() <-chan AuditFileHealthUpdate {
+	return r.healthUpdates
 }
 
 func (r *AuditFileReader) RuntimeHealth() (string, string) {

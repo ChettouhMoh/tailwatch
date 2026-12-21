@@ -107,6 +107,27 @@ func TestMigrateLab6OpenSSHCheckpoint(t *testing.T) {
 	}
 }
 
+func TestMigrateLab6UnknownOwnerFailsSafely(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "tailwatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const legacy = `{"since":123,"cursor":"unknown-cursor","recent":["old"]}`
+	if err := store.PutCheckpoint(ctx, db, CheckpointJournal, legacy); err != nil {
+		t.Fatal(err)
+	}
+	result, err := MigrateLegacyCollectorCheckpoint(ctx, db, "both")
+	if err == nil || result != "legacy-checkpoint-owner-unknown" {
+		t.Fatalf("unknown owner result=%q err=%v", result, err)
+	}
+	raw, ok, err := store.GetCheckpoint(ctx, db, CheckpointJournal)
+	if err != nil || !ok || raw != legacy {
+		t.Fatalf("legacy checkpoint changed: raw=%q ok=%v err=%v", raw, ok, err)
+	}
+}
+
 func TestCorruptCheckpointDoesNotResetCursor(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state")
 	for _, data := range []string{"{", "{}", `{"since":1,"pending":{"cursor":"c1"}}`} {

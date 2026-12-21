@@ -465,12 +465,12 @@ func MigrateLegacyCollectorCheckpoint(ctx context.Context, db *sql.DB, currentMo
 				owner = CheckpointTailscale
 			}
 		}
-		if owner == "" && currentMode == "openssh" {
-			owner = CheckpointOpenSSH
-		}
-		if owner == "" && currentMode == "tailscale" {
-			owner = CheckpointTailscale
-		}
+	}
+	if owner == "" && currentMode == "openssh" {
+		owner = CheckpointOpenSSH
+	}
+	if owner == "" && currentMode == "tailscale" {
+		owner = CheckpointTailscale
 	}
 	if owner == "" {
 		return "legacy-checkpoint-owner-unknown", errors.New("legacy journal checkpoint owner could not be determined; migration skipped")

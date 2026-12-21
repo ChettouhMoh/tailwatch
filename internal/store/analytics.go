@@ -48,6 +48,8 @@ type AnalyticsRange struct {
 
 type AnalyticsBucket struct {
 	Start      time.Time      `json:"start"`
+	From       time.Time      `json:"from"`
+	To         time.Time      `json:"to"`
 	Successful int            `json:"successful"`
 	Failed     int            `json:"failed"`
 	Denied     int            `json:"denied"`
@@ -162,14 +164,17 @@ func QueryAuthenticationAnalytics(ctx context.Context, db *sql.DB, rangeValue st
 	if err != nil {
 		return AnalyticsRange{}, err
 	}
+	now = time.Unix(now.Unix(), 0).UTC()
+	since = time.Unix(since.Unix(), 0).UTC()
+	rangeEnd := now.Add(time.Second)
 	out := AnalyticsRange{Categories: map[string]int{}, Buckets: []AnalyticsBucket{}}
 	err = db.QueryRowContext(ctx, `
 		SELECT COUNT(*),
 		       COALESCE(SUM(CASE WHEN outcome='SUCCESS' THEN 1 ELSE 0 END),0),
 		       COALESCE(SUM(CASE WHEN outcome='FAILED' THEN 1 ELSE 0 END),0),
 		       COALESCE(SUM(CASE WHEN outcome='DENIED' THEN 1 ELSE 0 END),0)
-		FROM authentication_attempts WHERE ts >= ? AND ts <= ?`,
-		since.Unix(), now.Unix()).Scan(&out.Total, &out.Successful, &out.Failed, &out.Denied)
+		FROM authentication_attempts WHERE ts >= ? AND ts < ?`,
+		since.Unix(), rangeEnd.Unix()).Scan(&out.Total, &out.Successful, &out.Failed, &out.Denied)
 	if err != nil {
 		return AnalyticsRange{}, err
 	}
@@ -179,8 +184,8 @@ func QueryAuthenticationAnalytics(ctx context.Context, db *sql.DB, rangeValue st
 	}
 	rows, err := db.QueryContext(ctx, `
 		SELECT ssh_server, transport, COUNT(*) FROM authentication_attempts
-		WHERE ts >= ? AND ts <= ? AND outcome='SUCCESS'
-		GROUP BY ssh_server, transport`, since.Unix(), now.Unix())
+		WHERE ts >= ? AND ts < ? AND outcome='SUCCESS'
+		GROUP BY ssh_server, transport`, since.Unix(), rangeEnd.Unix())
 	if err != nil {
 		return AnalyticsRange{}, err
 	}
@@ -212,10 +217,10 @@ func QueryAuthenticationAnalytics(ctx context.Context, db *sql.DB, rangeValue st
 	timeRows, err := db.QueryContext(ctx, `
 		SELECT (ts / ?) * ?, outcome, ssh_server, transport, COUNT(*)
 		FROM authentication_attempts
-		WHERE ts >= ? AND ts <= ?
+		WHERE ts >= ? AND ts < ?
 		GROUP BY (ts / ?) * ?, outcome, ssh_server, transport
 		ORDER BY (ts / ?) * ?`, bucketSeconds, bucketSeconds,
-		since.Unix(), now.Unix(), bucketSeconds, bucketSeconds,
+		since.Unix(), rangeEnd.Unix(), bucketSeconds, bucketSeconds,
 		bucketSeconds, bucketSeconds)
 	if err != nil {
 		return AnalyticsRange{}, err
@@ -256,12 +261,26 @@ func QueryAuthenticationAnalytics(ctx context.Context, db *sql.DB, rangeValue st
 	if err := timeRows.Err(); err != nil {
 		return AnalyticsRange{}, err
 	}
-	for start := since.Unix() - (since.Unix() % bucketSeconds); start <= now.Unix(); start += bucketSeconds {
+	for start := since.Unix() - (since.Unix() % bucketSeconds); start < rangeEnd.Unix(); start += bucketSeconds {
+		bucketStart := start
+		if bucketStart < since.Unix() {
+			bucketStart = since.Unix()
+		}
+		bucketEnd := start + bucketSeconds
+		if bucketEnd > rangeEnd.Unix() {
+			bucketEnd = rangeEnd.Unix()
+		}
 		if bucket := bucketMap[start]; bucket != nil {
+			bucket.Start = time.Unix(start, 0).UTC()
+			bucket.From = time.Unix(bucketStart, 0).UTC()
+			bucket.To = time.Unix(bucketEnd, 0).UTC()
 			out.Buckets = append(out.Buckets, *bucket)
 		} else {
 			out.Buckets = append(out.Buckets, AnalyticsBucket{
-				Start: time.Unix(start, 0).UTC(), Categories: map[string]int{},
+				Start:      time.Unix(start, 0).UTC(),
+				From:       time.Unix(bucketStart, 0).UTC(),
+				To:         time.Unix(bucketEnd, 0).UTC(),
+				Categories: map[string]int{},
 			})
 		}
 	}
@@ -287,12 +306,15 @@ type AuthenticationAttemptFilter struct {
 }
 
 func QueryAuthenticationAttempts(ctx context.Context, db *sql.DB, filter AuthenticationAttemptFilter) ([]AuthenticationAttempt, error) {
-	if filter.Limit <= 0 || filter.Limit > 200 {
+	if filter.Limit <= 0 {
 		filter.Limit = 50
+	}
+	if filter.Limit > 201 {
+		return nil, fmt.Errorf("limit exceeds 200")
 	}
 	query := `SELECT id, ts, server, ssh_server, transport, outcome, username, source_ip,
 		auth_method, tailscale_login, device_hostname, device_id, reason, collector
-		FROM authentication_attempts WHERE ts >= ? AND ts <= ?`
+		FROM authentication_attempts WHERE ts >= ? AND ts < ?`
 	args := []any{filter.Since.Unix(), filter.Until.Unix()}
 	if filter.Outcome != "" {
 		if filter.Outcome != OutcomeSuccess && filter.Outcome != OutcomeFailed && filter.Outcome != OutcomeDenied {
@@ -335,7 +357,7 @@ func QueryAuthenticationAttempts(ctx context.Context, db *sql.DB, filter Authent
 		args = append(args, cursorTS, cursorTS, parts[1])
 	}
 	query += ` ORDER BY ts DESC, id DESC LIMIT ?`
-	args = append(args, filter.Limit)
+	args = append(args, filter.Limit+1)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

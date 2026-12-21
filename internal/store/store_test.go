@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -324,6 +325,45 @@ func TestPrune(t *testing.T) {
 	n, err := PruneEvents(ctx, db, time.Now().Add(-48*time.Hour))
 	if err != nil || n != 1 {
 		t.Fatalf("pruned=%d err=%v", n, err)
+	}
+}
+
+func TestAuthenticationAttemptKeysetPagination(t *testing.T) {
+	ctx, db := newTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	for i := 0; i < 3; i++ {
+		attempt := AuthenticationAttempt{
+			ID: fmt.Sprintf("same-%d", i), TS: now,
+			Server: "server", SSHServer: "openssh", Transport: "direct",
+			Outcome: OutcomeFailed,
+		}
+		if _, err := AppendAuthenticationAttempt(ctx, db, attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := QueryAuthenticationAttempts(ctx, db, AuthenticationAttemptFilter{
+		Since: now.Add(-time.Hour), Until: now.Add(time.Second), Limit: 2,
+	})
+	if err != nil || len(first) != 3 {
+		t.Fatalf("first page=%+v err=%v", first, err)
+	}
+	pageOne := first[:2]
+	cursor := fmt.Sprintf("%d:%s", pageOne[len(pageOne)-1].TS.Unix(), pageOne[len(pageOne)-1].ID)
+	second, err := QueryAuthenticationAttempts(ctx, db, AuthenticationAttemptFilter{
+		Since: now.Add(-time.Hour), Until: now.Add(time.Second), Limit: 2, Cursor: cursor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("second page=%+v", second)
+	}
+	for _, item := range second {
+		for _, prior := range pageOne {
+			if item.ID == prior.ID {
+				t.Fatalf("duplicate keyset record %q", item.ID)
+			}
+		}
 	}
 }
 
