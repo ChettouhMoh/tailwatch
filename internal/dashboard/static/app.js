@@ -178,6 +178,42 @@ function healthRow(label,value,mono){
 
 let monitoringHasData=false;
 let authAnalyticsRequest=0;
+let authAttemptsRequest=0;
+
+async function loadAuthAttempts(button){
+  if(!button)return;
+  const request=++authAttemptsRequest;
+  const root=document.getElementById('auth_attempt_results');
+  const context=document.getElementById('auth_attempt_context');
+  const params=new URLSearchParams({from:button.dataset.from,to:button.dataset.to,limit:'50'});
+  if(button.dataset.category)params.set('category',button.dataset.category);
+  if(button.dataset.outcome)params.set('outcome',button.dataset.outcome);
+  if(context){
+    context.hidden=false;
+    context.innerHTML='<strong>Selected attempts</strong> <button type="button" id="clear_auth_attempts" class="button button--secondary">Clear</button>';
+  }
+  if(root)root.innerHTML='<div class="loading-state"><span class="spinner"></span>Loading authentication attempts…</div>';
+  try{
+    const data=await api('/api/monitoring/attempts?'+params.toString());
+    if(request!==authAttemptsRequest)return;
+    if(!root)return;
+    if(!data.attempts||data.attempts.length===0){
+      root.innerHTML='<p class="monitoring-empty muted">No authentication attempts match this selection.</p>';
+      return;
+    }
+    root.innerHTML='<div class="auth-attempt-list">'+data.attempts.map(a=>{
+      const fields=[
+        ['Time',fmt(a.ts)],['Outcome',a.outcome],['Username',a.username||'Unknown'],
+        ['Source IP',a.source_ip||'Unknown'],['Implementation',a.ssh_server||'Unknown'],
+        ['Transport',a.transport||'unknown'],['Method',a.auth_method||'Unavailable'],
+        ['Collector',a.collector||'Unknown'],['Reason',a.reason||'No reason supplied']
+      ];
+      return '<article class="auth-attempt-row">'+fields.map(f=>'<div><span>'+esc(f[0])+'</span><strong>'+esc(f[1])+'</strong></div>').join('')+'</article>';
+    }).join('')+'</div>';
+  }catch(e){
+    if(request===authAttemptsRequest&&root)root.innerHTML='<p class="monitoring-empty bad">'+esc(e.message)+'</p>';
+  }
+}
 
 async function loadAuthAnalytics(){
   const request=++authAnalyticsRequest;
@@ -217,17 +253,26 @@ function renderAuthAnalyticsChart(buckets){
     const direct=Math.max(0,Number(categories.OPENSSH_DIRECT||0));
     const tailscaleOpen=Math.max(0,Number(categories.OPENSSH_TAILSCALE||0));
     const tailscale=Math.max(0,Number(categories.TAILSCALE_SSH||0));
+    const unknown=Math.max(0,Number(categories.UNKNOWN||0));
     const unsuccessful=Math.max(0,(failed||0)+(denied||0));
     const height=Math.min(100,Math.round((total/max)*100));
     const segment=(count)=>total?Math.round((count/total)*height):0;
     const label=fmt(b.start);
-    const tooltip=label+': '+direct+' direct OpenSSH, '+tailscaleOpen+' OpenSSH over Tailscale, '+tailscale+' Tailscale SSH, '+unsuccessful+' failed or denied';
-    return '<div class="auth-chart-column" role="img" aria-label="'+esc(tooltip)+'" title="'+esc(tooltip)+'">'+
+    const tooltip=label+': '+direct+' direct OpenSSH, '+tailscaleOpen+' OpenSSH over Tailscale, '+tailscale+' Tailscale SSH, '+unknown+' unknown transport, '+unsuccessful+' failed or denied';
+    const start=new Date(b.start);
+    const range=document.getElementById('auth_analytics_range');
+    const rangeValue=range?range.value:'24h';
+    const bucketSeconds=rangeValue==='1h'?300:(rangeValue==='24h'?3600:86400);
+    const end=new Date(start.getTime()+bucketSeconds*1000);
+    const segmentButton=(count,cls,category,outcome)=>count?'<button type="button" class="auth-chart-segment '+cls+'" style="height:'+segment(count)+'px" data-from="'+esc(start.toISOString())+'" data-to="'+esc(end.toISOString())+'" data-category="'+esc(category||'')+'" data-outcome="'+esc(outcome||'')+'" aria-label="'+esc(label+': '+count+' '+(category||outcome||'authentication attempts'))+'"></button>':'';
+    return '<div class="auth-chart-column" aria-label="'+esc(tooltip)+'" title="'+esc(tooltip)+'">'+
       '<div class="auth-chart-stack" style="height:'+height+'px">'+
-      (direct?'<span class="auth-chart-direct" style="height:'+segment(direct)+'px"></span>':'')+
-      (tailscaleOpen?'<span class="auth-chart-open-tailscale" style="height:'+segment(tailscaleOpen)+'px"></span>':'')+
-      (tailscale?'<span class="auth-chart-tailscale" style="height:'+segment(tailscale)+'px"></span>':'')+
-      (unsuccessful?'<span class="auth-chart-unsuccessful" style="height:'+segment(unsuccessful)+'px"></span>':'')+
+      segmentButton(direct,'auth-chart-direct','OPENSSH_DIRECT','')+
+      segmentButton(tailscaleOpen,'auth-chart-open-tailscale','OPENSSH_TAILSCALE','')+
+      segmentButton(tailscale,'auth-chart-tailscale','TAILSCALE_SSH','')+
+      segmentButton(unknown,'auth-chart-unknown','UNKNOWN','')+
+      (denied?segmentButton(denied,'auth-chart-unsuccessful','','DENIED'):'')+
+      (failed?segmentButton(failed,'auth-chart-unsuccessful','','FAILED'):'')+
       '</div><span class="auth-chart-label">'+esc(label.split(',')[0])+'</span></div>';
   }).join('')+'</div>';
 }
@@ -805,6 +850,20 @@ document.addEventListener('DOMContentLoaded',()=>{
     if(refresh)refresh.addEventListener('click',loadMonitoring);
     const range=document.getElementById('auth_analytics_range');
     if(range)range.addEventListener('change',loadAuthAnalytics);
+    const chart=document.getElementById('auth_analytics_chart');
+    if(chart)chart.addEventListener('click',event=>{
+      const segment=event.target.closest('.auth-chart-segment');
+      if(segment)loadAuthAttempts(segment);
+    });
+    const context=document.getElementById('auth_attempt_context');
+    if(context)context.addEventListener('click',event=>{
+      if(event.target.closest('#clear_auth_attempts')){
+        authAttemptsRequest++;
+        context.hidden=true;
+        const root=document.getElementById('auth_attempt_results');
+        if(root)root.innerHTML='';
+      }
+    });
   }
   if(p==='/trust')loadTrust();
   if(p==='/notifications'){

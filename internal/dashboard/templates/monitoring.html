@@ -69,11 +69,14 @@
           <span><i class="legend-direct"></i>OpenSSH direct</span>
           <span><i class="legend-ts"></i>OpenSSH over Tailscale</span>
           <span><i class="legend-tailscale"></i>Tailscale SSH</span>
+          <span><i class="legend-unknown"></i>Unknown transport</span>
           <span><i class="legend-failed"></i>Failed / denied</span>
         </div>
         <div id="auth_analytics_chart" class="auth-analytics-chart" aria-label="Authentication outcome chart">
           <div class="loading-state"><span class="spinner"></span>Loading analytics…</div>
         </div>
+        <div id="auth_attempt_context" class="auth-attempt-context" hidden></div>
+        <div id="auth_attempt_results" class="auth-attempt-results" aria-live="polite"></div>
       </section>
 
       <section class="panel">

@@ -173,9 +173,31 @@ func (s *Server) apiMonitoringAttempts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rangeValue := r.URL.Query().Get("range")
-	since, _, err := store.ParseAnalyticsRange(rangeValue, time.Now())
+	now := time.Now()
+	since, _, err := store.ParseAnalyticsRange(rangeValue, now)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	until := now
+	if from := r.URL.Query().Get("from"); from != "" {
+		parsed, parseErr := time.Parse(time.RFC3339, from)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid from timestamp")
+			return
+		}
+		since = parsed
+	}
+	if to := r.URL.Query().Get("to"); to != "" {
+		parsed, parseErr := time.Parse(time.RFC3339, to)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid to timestamp")
+			return
+		}
+		until = parsed
+	}
+	if since.After(until) {
+		writeError(w, http.StatusBadRequest, "from must not be after to")
 		return
 	}
 	limit, err := parseInt(r.URL.Query().Get("limit"))
@@ -186,13 +208,20 @@ func (s *Server) apiMonitoringAttempts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attempts, err := store.QueryAuthenticationAttempts(r.Context(), s.db, store.AuthenticationAttemptFilter{
-		Since: since, Until: time.Now(), Outcome: r.URL.Query().Get("outcome"), Limit: limit,
+		Since: since, Until: until, Outcome: r.URL.Query().Get("outcome"),
+		Category: r.URL.Query().Get("category"), Collector: r.URL.Query().Get("collector"),
+		Cursor: r.URL.Query().Get("cursor"), Limit: limit,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"attempts": attempts})
+	nextCursor := ""
+	if len(attempts) == limit {
+		last := attempts[len(attempts)-1]
+		nextCursor = fmt.Sprintf("%d:%s", last.TS.Unix(), last.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"attempts": attempts, "next_cursor": nextCursor})
 }
 
 func (s *Server) apiTerminalSummary(w http.ResponseWriter, r *http.Request) {
