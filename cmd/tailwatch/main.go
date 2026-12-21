@@ -165,6 +165,39 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	return nil
 }
 
+func startRetentionMaintenance(ctx context.Context, db *sql.DB, days int, logger *slog.Logger) func() {
+	prune := func() {
+		cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
+		if _, err := store.PruneEvents(ctx, db, cutoff); err != nil {
+			logger.Error("event retention pruning failed", "error", err)
+		}
+		if _, err := store.PruneAuthenticationAttempts(ctx, db, cutoff); err != nil {
+			logger.Error("authentication retention pruning failed", "error", err)
+		}
+	}
+	prune()
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				prune()
+			}
+		}
+	}()
+	return func() {
+		select {
+		case <-done:
+		default:
+		}
+	}
+}
+
 // serve runs the collector and the embedded dashboard together.
 func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, statePath string, stdout, stderr io.Writer, logger *slog.Logger) error {
 	db, err := store.Open(dbFile)
@@ -172,6 +205,10 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
+	if cfg.Monitor.EventRetentionDays > 0 {
+		stopRetention := startRetentionMaintenance(ctx, db, cfg.Monitor.EventRetentionDays, logger)
+		defer stopRetention()
+	}
 
 	boot, _, err := store.ReadBootstrap(bootstrapPath)
 	if err != nil {
@@ -245,9 +282,9 @@ func serve(ctx context.Context, cfg *config.Config, dbFile, bootstrapPath, state
 	// Select and start the appropriate collector based on the detected source
 	switch {
 	case cfg.Monitor.Mode == "both":
-		_, tailscaleSub, _ := source.Detect(ctx, source.ModeTailscale, cfg.Tailscale.Binary)
+		_, tailscaleSub, tailscaleAuditSource := source.Detect(ctx, source.ModeTailscale, cfg.Tailscale.Binary)
 		logger.Info("starting concurrent OpenSSH and Tailscale SSH collectors")
-		return runBothJournalCollectors(ctx, db, daemon, logger, cfg, statePath, stderr, tailscaleSub)
+		return runBothCollectors(ctx, db, daemon, logger, cfg, statePath, stderr, tailscaleSub, tailscaleAuditSource)
 	case mode == source.ModeTailscale && auditSource == source.AuditSourceFile:
 		// Tailscale SSH with audit file source - start AuditFileReader only
 		logger.Info("starting audit file reader", "path", "/var/log/audit/audit.log")
@@ -346,12 +383,36 @@ func persistFunc(db *sql.DB) func(context.Context, events.Event) error {
 	}
 }
 
+var collectorHealthMu sync.Mutex
+
 func recordCollectorHealth(ctx context.Context, db *sql.DB, binary, mode, selected, startupState, runtimeState, lastError string) {
+	collectorHealthMu.Lock()
+	defer collectorHealthMu.Unlock()
 	h, _, _ := source.Detect(ctx, source.Mode(mode), binary)
 	h.SelectedCollector = selected
 	h.CollectorStartup = startupState
 	h.CollectorRuntimeState = runtimeState
 	h.LastCollectorError = lastError
+	if raw, ok, _ := store.GetHealth(ctx, db); ok {
+		var previous source.Health
+		if json.Unmarshal([]byte(raw), &previous) == nil && previous.Collectors != nil {
+			h.Collectors = previous.Collectors
+		}
+	}
+	if h.Collectors == nil {
+		h.Collectors = map[string]source.CollectorHealth{}
+	}
+	id := selected
+	switch selected {
+	case "openssh_journal":
+		id = "openssh"
+	case "tailscale_audit_journal", "tailscale_audit_file", "tailscale_legacy_journal", "tailscale_journal":
+		id = "tailscale"
+	}
+	h.Collectors[id] = source.CollectorHealth{
+		ID: id, Source: selected, Startup: startupState, Runtime: runtimeState,
+		LastError: lastError, Enabled: true,
+	}
 	if data, err := json.Marshal(h); err == nil {
 		_ = store.PutHealth(ctx, db, string(data))
 	}
@@ -434,10 +495,19 @@ func runJournalCollector(ctx context.Context, db *sql.DB, daemon *app.App, logge
 		})
 
 	started := false
-	err := daemon.FollowModeWithStartup(ctx, mode, sub, statePath, stderr, func() {
-		started = true
-		state.setStartup("success", "running")
-	})
+	followErr := error(nil)
+	if cfg.Monitor.Mode == "both" {
+		followErr = daemon.FollowModeWithStartupIndependent(ctx, mode, sub, statePath, stderr, func() {
+			started = true
+			state.setStartup("success", "running")
+		})
+	} else {
+		followErr = daemon.FollowModeWithStartup(ctx, mode, sub, statePath, stderr, func() {
+			started = true
+			state.setStartup("success", "running")
+		})
+	}
+	err := followErr
 	healthLoopStop()
 
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -456,10 +526,11 @@ func runJournalCollector(ctx context.Context, db *sql.DB, daemon *app.App, logge
 	return nil
 }
 
-func runBothJournalCollectors(ctx context.Context, db *sql.DB, daemon *app.App, logger *slog.Logger,
-	cfg *config.Config, statePath string, stderr io.Writer, tailscaleSub source.TailscaleSubSource) error {
+func runBothCollectors(ctx context.Context, db *sql.DB, daemon *app.App, logger *slog.Logger,
+	cfg *config.Config, statePath string, stderr io.Writer, tailscaleSub source.TailscaleSubSource,
+	auditSource source.AuditSource) error {
 	var wg sync.WaitGroup
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	start := func(name, collectorStatePath, selected string, mode source.Mode, sub source.TailscaleSubSource) {
 		wg.Add(1)
 		go func() {
@@ -472,13 +543,30 @@ func runBothJournalCollectors(ctx context.Context, db *sql.DB, daemon *app.App, 
 		}()
 	}
 	start("openssh", statePath+".openssh", "openssh_journal", source.ModeOpenSSH, source.SubAudit)
-	start("tailscale", statePath+".tailscale", "tailscale_journal", source.ModeTailscale, tailscaleSub)
+	switch auditSource {
+	case source.AuditSourceFile:
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reader := source.NewAuditFileReader("/var/log/audit/audit.log", db, logger)
+			err := reader.Start(ctx, func(r source.Record) error { return daemon.HandleRecord(ctx, r) })
+			if err != nil && ctx.Err() == nil {
+				logger.Error("SSH collector stopped", "collector", "tailscale", "source", "audit_file", "error", err)
+				errCh <- err
+			}
+		}()
+	case source.AuditSourceLegacy:
+		start("tailscale", statePath+".tailscale", "tailscale_legacy_journal", source.ModeTailscale, source.SubLegacy)
+	default:
+		start("tailscale", statePath+".tailscale", "tailscale_audit_journal", source.ModeTailscale, source.SubAudit)
+	}
 
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(done)
 	}()
+	var unexpected error
 	for {
 		select {
 		case <-ctx.Done():
@@ -486,7 +574,13 @@ func runBothJournalCollectors(ctx context.Context, db *sql.DB, daemon *app.App, 
 			return ctx.Err()
 		case err := <-errCh:
 			logger.Error("independent collector failure", "error", err)
+			if unexpected == nil {
+				unexpected = err
+			}
 		case <-done:
+			if unexpected != nil {
+				return fmt.Errorf("SSH collectors stopped: %w", unexpected)
+			}
 			return nil
 		}
 	}
