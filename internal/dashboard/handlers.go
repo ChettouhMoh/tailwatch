@@ -167,6 +167,34 @@ func (s *Server) apiMonitoringAnalytics(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, result)
 }
 
+func (s *Server) apiMonitoringAttempts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	rangeValue := r.URL.Query().Get("range")
+	since, _, err := store.ParseAnalyticsRange(rangeValue, time.Now())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit, err := parseInt(r.URL.Query().Get("limit"))
+	if r.URL.Query().Get("limit") == "" {
+		limit = 50
+	} else if err != nil || limit < 1 || limit > 200 {
+		writeError(w, http.StatusBadRequest, "limit must be between 1 and 200")
+		return
+	}
+	attempts, err := store.QueryAuthenticationAttempts(r.Context(), s.db, store.AuthenticationAttemptFilter{
+		Since: since, Until: time.Now(), Outcome: r.URL.Query().Get("outcome"), Limit: limit,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"attempts": attempts})
+}
+
 func (s *Server) apiTerminalSummary(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -174,11 +202,11 @@ func (s *Server) apiTerminalSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"recording_enabled":        s.cfg.Monitor.TerminalRecordingEnabled,
-		"recording_status":         "disabled",
-		"recent_sessions_recorded": 0,
-		"commands_today":           0,
-		"unique_users":             0,
-		"storage_bytes":            0,
+		"recording_status":         "not_implemented",
+		"recent_sessions_recorded": nil,
+		"commands_today":           nil,
+		"unique_users":             nil,
+		"storage_bytes":            nil,
 	})
 }
 

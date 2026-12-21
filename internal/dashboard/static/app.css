@@ -770,6 +770,13 @@ textarea { resize: vertical; min-height: 96px; }
 .auth-chart-success { display:block; background: var(--tw-status-success); border-radius: 3px 3px 0 0; min-height:2px; }
 .auth-chart-unsuccessful { display:block; background: var(--tw-status-error); border-radius: 0 0 3px 3px; min-height:2px; }
 .auth-chart-label { height: 24px; padding-top:6px; color:var(--tw-text-subtle); font-size:10px; white-space:nowrap; }
+.auth-chart-legend { display:flex; flex-wrap:wrap; gap:12px; padding:0 18px 10px; color:var(--tw-text-secondary); font-size:12px; }
+.auth-chart-legend span { display:inline-flex; align-items:center; gap:6px; }
+.auth-chart-legend i { width:9px; height:9px; border-radius:2px; display:inline-block; }
+.legend-direct { background:#10B981; }.legend-ts { background:#14B8A6; }.legend-tailscale { background:#38BDF8; }.legend-failed { background:#EF4444; }
+.auth-chart-direct { display:block; background:#10B981; min-height:2px; }
+.auth-chart-open-tailscale { display:block; background:#14B8A6; min-height:2px; }
+.auth-chart-tailscale { display:block; background:#38BDF8; min-height:2px; }
 
 .ok { color: var(--tw-status-success); }
 .bad { color: var(--tw-status-error); }

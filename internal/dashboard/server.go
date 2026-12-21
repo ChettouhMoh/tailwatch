@@ -95,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/notifications/test", s.withAuthAPI(s.apiTestNotification))
 	mux.HandleFunc("/api/health", s.withAuthAPI(s.apiHealth))
 	mux.HandleFunc("/api/monitoring/analytics", s.withAuthAPI(s.apiMonitoringAnalytics))
+	mux.HandleFunc("/api/monitoring/attempts", s.withAuthAPI(s.apiMonitoringAttempts))
 	mux.HandleFunc("/api/monitoring/terminal/summary", s.withAuthAPI(s.apiTerminalSummary))
 	mux.HandleFunc("/api/account/password", s.withAuthAPI(s.apiChangePassword))
 

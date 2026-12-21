@@ -65,6 +65,12 @@
           <article class="metric-card"><div class="metric-card__label">Success rate</div><strong class="metric-card__value" id="auth_success_pct">—</strong></article>
         </div>
         <div id="auth_analytics_error" class="monitoring-alert monitoring-alert--error" role="alert" hidden></div>
+        <div class="auth-chart-legend" aria-label="Chart legend">
+          <span><i class="legend-direct"></i>OpenSSH direct</span>
+          <span><i class="legend-ts"></i>OpenSSH over Tailscale</span>
+          <span><i class="legend-tailscale"></i>Tailscale SSH</span>
+          <span><i class="legend-failed"></i>Failed / denied</span>
+        </div>
         <div id="auth_analytics_chart" class="auth-analytics-chart" aria-label="Authentication outcome chart">
           <div class="loading-state"><span class="spinner"></span>Loading analytics…</div>
         </div>

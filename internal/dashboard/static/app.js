@@ -177,13 +177,16 @@ function healthRow(label,value,mono){
 }
 
 let monitoringHasData=false;
+let authAnalyticsRequest=0;
 
 async function loadAuthAnalytics(){
+  const request=++authAnalyticsRequest;
   const range=document.getElementById('auth_analytics_range');
   const value=range?range.value:'24h';
   const error=document.getElementById('auth_analytics_error');
   try{
     const data=await api('/api/monitoring/analytics?range='+encodeURIComponent(value));
+    if(request!==authAnalyticsRequest)return;
     setMonitoringText('auth_total',String(data.total_attempts||0));
     setMonitoringText('auth_success',String(data.successful_attempts||0));
     setMonitoringText('auth_unsuccessful',String((data.failed_attempts||0)+(data.denied_attempts||0)));
@@ -210,14 +213,21 @@ function renderAuthAnalyticsChart(buckets){
   chart.innerHTML='<div class="auth-chart-bars">'+buckets.map(b=>{
     const success=b.successful||0, failed=b.failed||0, denied=b.denied||0;
     const total=success+failed+denied;
-    const height=Math.round((total/max)*100);
-    const successHeight=total?Math.round((success/total)*height):0;
-    const failedHeight=total?Math.round(((failed+denied)/total)*height):0;
+    const categories=b.success_categories||{};
+    const direct=Math.max(0,Number(categories.OPENSSH_DIRECT||0));
+    const tailscaleOpen=Math.max(0,Number(categories.OPENSSH_TAILSCALE||0));
+    const tailscale=Math.max(0,Number(categories.TAILSCALE_SSH||0));
+    const unsuccessful=Math.max(0,(failed||0)+(denied||0));
+    const height=Math.min(100,Math.round((total/max)*100));
+    const segment=(count)=>total?Math.round((count/total)*height):0;
     const label=fmt(b.start);
-    return '<div class="auth-chart-column" title="'+esc(label+': '+total+' attempts')+'">'+
+    const tooltip=label+': '+direct+' direct OpenSSH, '+tailscaleOpen+' OpenSSH over Tailscale, '+tailscale+' Tailscale SSH, '+unsuccessful+' failed or denied';
+    return '<div class="auth-chart-column" role="img" aria-label="'+esc(tooltip)+'" title="'+esc(tooltip)+'">'+
       '<div class="auth-chart-stack" style="height:'+height+'px">'+
-      (success?'<span class="auth-chart-success" style="height:'+successHeight+'px" title="'+success+' successful"></span>':'')+
-      (failed||denied?'<span class="auth-chart-unsuccessful" style="height:'+failedHeight+'px" title="'+(failed+denied)+' failed or denied"></span>':'')+
+      (direct?'<span class="auth-chart-direct" style="height:'+segment(direct)+'px"></span>':'')+
+      (tailscaleOpen?'<span class="auth-chart-open-tailscale" style="height:'+segment(tailscaleOpen)+'px"></span>':'')+
+      (tailscale?'<span class="auth-chart-tailscale" style="height:'+segment(tailscale)+'px"></span>':'')+
+      (unsuccessful?'<span class="auth-chart-unsuccessful" style="height:'+segment(unsuccessful)+'px"></span>':'')+
       '</div><span class="auth-chart-label">'+esc(label.split(',')[0])+'</span></div>';
   }).join('')+'</div>';
 }
@@ -291,6 +301,14 @@ function renderMonitoring(data){
   if(sources)sources.innerHTML=monitoringSourceRows(health);
   const diagnostics=document.getElementById('monitoring_diagnostics');
   if(diagnostics)diagnostics.innerHTML=monitoringDiagnostics(health);
+  if(diagnostics&&health.collectors){
+    const coverage=Object.keys(health.collectors).map(id=>{
+      const c=health.collectors[id];
+      return monitoringNotice(c.runtime==='running'?'info':(c.runtime==='error'||c.startup==='failed'?'error':'warning'),
+        'Collector '+esc(id), 'Source: '+esc(c.source||'unknown')+' · Startup: '+esc(c.startup||'unknown')+' · Runtime: '+esc(c.runtime||'unknown')+(c.last_error?' · Error: '+esc(c.last_error):''));
+    }).join('');
+    diagnostics.innerHTML=coverage+diagnostics.innerHTML;
+  }
 }
 
 function monitoringCollectorStatus(health){
