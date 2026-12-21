@@ -153,6 +153,35 @@ func (s *Server) apiEvent(w http.ResponseWriter, r *http.Request) {
 
 // --- API: health ---
 
+func (s *Server) apiMonitoringAnalytics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	rangeValue := r.URL.Query().Get("range")
+	result, err := store.QueryAuthenticationAnalytics(r.Context(), s.db, rangeValue, time.Now())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) apiTerminalSummary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"recording_enabled":        s.cfg.Monitor.TerminalRecordingEnabled,
+		"recording_status":         "disabled",
+		"recent_sessions_recorded": 0,
+		"commands_today":           0,
+		"unique_users":             0,
+		"storage_bytes":            0,
+	})
+}
+
 func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 	raw, ok, err := store.GetHealth(r.Context(), s.db)
 	if err != nil {

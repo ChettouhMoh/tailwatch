@@ -178,6 +178,50 @@ function healthRow(label,value,mono){
 
 let monitoringHasData=false;
 
+async function loadAuthAnalytics(){
+  const range=document.getElementById('auth_analytics_range');
+  const value=range?range.value:'24h';
+  const error=document.getElementById('auth_analytics_error');
+  try{
+    const data=await api('/api/monitoring/analytics?range='+encodeURIComponent(value));
+    setMonitoringText('auth_total',String(data.total_attempts||0));
+    setMonitoringText('auth_success',String(data.successful_attempts||0));
+    setMonitoringText('auth_unsuccessful',String((data.failed_attempts||0)+(data.denied_attempts||0)));
+    setMonitoringText('auth_success_pct',(data.success_percentage||0).toFixed(1)+'%');
+    renderAuthAnalyticsChart(data.time_series||[]);
+    if(error){error.hidden=true;error.textContent=''}
+  }catch(e){
+    if(error){error.textContent='Authentication analytics unavailable: '+e.message;error.hidden=false}
+  }
+}
+
+function renderAuthAnalyticsChart(buckets){
+  const chart=document.getElementById('auth_analytics_chart');
+  if(!chart)return;
+  if(!buckets.length){
+    chart.innerHTML='<p class="monitoring-empty muted">No authentication attempts have been collected for this range.</p>';
+    return;
+  }
+  let max=1;
+  buckets.forEach(b=>{
+    const total=(b.successful||0)+(b.failed||0)+(b.denied||0);
+    if(total>max)max=total;
+  });
+  chart.innerHTML='<div class="auth-chart-bars">'+buckets.map(b=>{
+    const success=b.successful||0, failed=b.failed||0, denied=b.denied||0;
+    const total=success+failed+denied;
+    const height=Math.round((total/max)*100);
+    const successHeight=total?Math.round((success/total)*height):0;
+    const failedHeight=total?Math.round(((failed+denied)/total)*height):0;
+    const label=fmt(b.start);
+    return '<div class="auth-chart-column" title="'+esc(label+': '+total+' attempts')+'">'+
+      '<div class="auth-chart-stack" style="height:'+height+'px">'+
+      (success?'<span class="auth-chart-success" style="height:'+successHeight+'px" title="'+success+' successful"></span>':'')+
+      (failed||denied?'<span class="auth-chart-unsuccessful" style="height:'+failedHeight+'px" title="'+(failed+denied)+' failed or denied"></span>':'')+
+      '</div><span class="auth-chart-label">'+esc(label.split(',')[0])+'</span></div>';
+  }).join('')+'</div>';
+}
+
 async function loadMonitoring(){
   const button=document.getElementById('monitoring_refresh');
   const error=document.getElementById('monitoring_refresh_error');
@@ -186,6 +230,7 @@ async function loadMonitoring(){
   try{
     const data=await api('/api/health');
     renderMonitoring(data);
+    loadAuthAnalytics();
     monitoringHasData=true;
     if(error){error.hidden=true;error.textContent=''}
     const refreshed=document.getElementById('monitoring_refreshed');
@@ -740,6 +785,8 @@ document.addEventListener('DOMContentLoaded',()=>{
     loadMonitoring();
     const refresh=document.getElementById('monitoring_refresh');
     if(refresh)refresh.addEventListener('click',loadMonitoring);
+    const range=document.getElementById('auth_analytics_range');
+    if(range)range.addEventListener('change',loadAuthAnalytics);
   }
   if(p==='/trust')loadTrust();
   if(p==='/notifications'){

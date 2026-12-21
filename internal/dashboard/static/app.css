@@ -762,6 +762,14 @@ textarea { resize: vertical; min-height: 96px; }
   background: rgba(239, 68, 68, .08);
 }
 .monitoring-footnote { margin: 4px 0 0; color: var(--tw-text-subtle); font-size: 12px; }
+.auth-analytics-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 14px 18px 4px; }
+.auth-analytics-chart { min-height: 220px; padding: 18px; overflow-x: auto; }
+.auth-chart-bars { min-width: 480px; height: 180px; display: flex; align-items: flex-end; gap: 8px; border-bottom: 1px solid var(--tw-border-default); }
+.auth-chart-column { height: 180px; flex: 1 1 28px; min-width: 28px; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; }
+.auth-chart-stack { width: 100%; max-width: 42px; display:flex; flex-direction:column-reverse; justify-content:flex-start; }
+.auth-chart-success { display:block; background: var(--tw-status-success); border-radius: 3px 3px 0 0; min-height:2px; }
+.auth-chart-unsuccessful { display:block; background: var(--tw-status-error); border-radius: 0 0 3px 3px; min-height:2px; }
+.auth-chart-label { height: 24px; padding-top:6px; color:var(--tw-text-subtle); font-size:10px; white-space:nowrap; }
 
 .ok { color: var(--tw-status-success); }
 .bad { color: var(--tw-status-error); }

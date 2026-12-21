@@ -158,6 +158,8 @@ Follow service logs with:
 sudo journalctl -u tailwatch -f
 ```
 
-The dashboard's Monitoring page is not yet implemented. Also, `monitor.event_retention_days` is accepted and validated, but automatic event pruning is not currently wired into the running application; do not rely on that setting to remove old events.
+The Monitoring page provides SSH authentication totals and trends, plus collector health diagnostics. `monitor.mode` accepts `openssh`, `tailscale`, or `both`; `both` runs independent OpenSSH and Tailscale collectors with separate journal checkpoints. Failed and denied authentication records use a dedicated analytics table and do not create successful-login notifications.
 
-Tailwatch only reports successful authentication events available in its selected log source. Tailscale SSH's legacy diagnostic fallback is version-sensitive, and event completeness depends on the host making the relevant journal or audit source readable to the service. Tailwatch does not change SSH, Tailscale, ACL, or firewall configuration.
+Terminal recording is disabled by default. `monitor.terminal_recording_enabled` is reserved for explicit opt-in setup and does not install or modify SSH, PAM, shell, or Tailscale configuration. Tailwatch does not claim command/output capture when no supported recorder integration is active.
+
+`monitor.event_retention_days` follows existing event retention policy for authentication analytics. Tailwatch only reports authentication outcomes available in readable log sources. Tailscale SSH's legacy diagnostic fallback is version-sensitive, and event completeness depends on the host making the relevant journal or audit source readable to the service. Tailwatch does not change SSH, Tailscale, ACL, or firewall configuration.
