@@ -15,6 +15,13 @@ import (
 
 const recentLimit = 256
 
+const (
+	CheckpointJournal   = "journal"
+	CheckpointOpenSSH   = "journal_openssh"
+	CheckpointTailscale = "journal_tailscale"
+	CheckpointAuditFile = "audit_file"
+)
+
 type pendingEvent struct {
 	Cursor string       `json:"cursor"`
 	Event  events.Event `json:"event"`

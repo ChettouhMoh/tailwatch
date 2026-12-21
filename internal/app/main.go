@@ -77,6 +77,18 @@ func (a *App) event(ctx context.Context, session events.Session) (events.Event, 
 	if err := ctx.Err(); err != nil {
 		return events.Event{}, err
 	}
+	switch session.SSHServer {
+	case events.TailscaleSSH:
+		session.Transport = "tailscale"
+	case events.OpenSSH:
+		if device != nil {
+			session.Transport = "tailscale"
+		} else if session.SourceIP.IsValid() && !monitor.IsTailnetAddress(session.SourceIP) {
+			session.Transport = "direct"
+		} else {
+			session.Transport = "unknown"
+		}
+	}
 	event := events.Event{Session: session, EventType: "SSH_SESSION_STARTED", Decision: monitor.Classify(a.cfg, session, device)}
 	if device != nil && (session.SSHServer == events.OpenSSH || device.LoginName == "" || device.LoginName == session.TailscaleUserIdentity) {
 		event.DeviceHostname = device.Hostname
@@ -89,16 +101,9 @@ func (a *App) event(ctx context.Context, session events.Session) (events.Event, 
 }
 
 func authenticationAttemptForEvent(event events.Event) store.AuthenticationAttempt {
-	transport := "unknown"
-	switch event.SSHServer {
-	case events.OpenSSH:
-		if event.TailscaleDeviceID != "" || event.PeerLogin != "" {
-			transport = "tailscale"
-		} else {
-			transport = "direct"
-		}
-	case events.TailscaleSSH:
-		transport = "tailscale"
+	transport := event.Transport
+	if transport == "" {
+		transport = "unknown"
 	}
 	return store.AuthenticationAttempt{
 		ID: event.ID, TS: event.Timestamp, Server: event.Server,
@@ -115,6 +120,10 @@ func authenticationAttemptForEvent(event events.Event) store.AuthenticationAttem
 		Collector: string(event.SSHServer),
 		Reason:    event.Reason,
 	}
+}
+
+func authenticationAttemptPointer(attempt store.AuthenticationAttempt) *store.AuthenticationAttempt {
+	return &attempt
 }
 
 // finishPending advances the cursor after the event has been persisted to the outbox.
@@ -143,16 +152,20 @@ func (a *App) finishPending(ctx context.Context, s *checkpoint, path string) err
 }
 
 type stream struct {
-	app          *App
-	state        *checkpoint
-	statePath    string
-	recordParser *source.SessionParser
-	lastSave     time.Time
-	delivered    int
-	malformed    int
+	app            *App
+	state          *checkpoint
+	statePath      string
+	checkpointKind string
+	recordParser   *source.SessionParser
+	lastSave       time.Time
+	delivered      int
+	malformed      int
 }
 
 func (s *stream) handle(ctx context.Context, record source.Record) error {
+	if s.checkpointKind == "" {
+		s.checkpointKind = CheckpointJournal
+	}
 	if s.statePath != "" && record.Cursor == "" {
 		return errors.New("journal entry has no cursor")
 	}
@@ -176,17 +189,36 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 		s.app.logger.Warn("skipping malformed SSH authentication record", "error", attemptErr, "cursor", record.Cursor)
 	}
 	if attempt != nil && s.app.db != nil {
-		stored, err := store.AppendAuthenticationAttempt(ctx, s.app.db, store.AuthenticationAttempt{
-			ID: attempt.ID, TS: attempt.Timestamp, Server: attempt.Server,
-			SSHServer: string(attempt.SSHServer), Transport: attempt.Transport,
-			Outcome: attempt.Outcome, Username: attempt.Username,
-			SourceIP: attempt.SourceIP.String(), AuthMethod: attempt.AuthMethod,
-			TailscaleLogin: attempt.TailscaleLogin, Reason: attempt.Reason,
-			Collector: attempt.Collector, Raw: attempt.Raw,
+		next := *s.state
+		next.Cursor = record.Cursor
+		next.Recent = append([]string(nil), s.state.Recent...)
+		serialized, err := marshalCheckpoint(&next)
+		if err != nil {
+			return fmt.Errorf("serialize authentication checkpoint: %w", err)
+		}
+		stored, err := store.AppendAuthenticationAttemptTx(ctx, s.app.db, store.AuthenticationAttemptTx{
+			Attempt: store.AuthenticationAttempt{
+				ID: attempt.ID, TS: attempt.Timestamp, Server: attempt.Server,
+				SSHServer: string(attempt.SSHServer), Transport: attempt.Transport,
+				Outcome: attempt.Outcome, Username: attempt.Username,
+				SourceIP: func() string {
+					if attempt.SourceIP.IsValid() {
+						return attempt.SourceIP.String()
+					}
+					return ""
+				}(), AuthMethod: attempt.AuthMethod,
+				TailscaleLogin: attempt.TailscaleLogin, Reason: attempt.Reason,
+				Collector: attempt.Collector, Raw: attempt.Raw,
+			},
+			CheckpointKind: s.checkpointKind,
+			Checkpoint:     serialized,
 		})
 		if err != nil {
 			return fmt.Errorf("persist authentication attempt: %w", err)
 		}
+		s.state.Cursor = next.Cursor
+		s.state.Recent = next.Recent
+		s.lastSave = time.Now()
 		if stored {
 			s.app.logger.Debug("recorded SSH authentication attempt", "attempt", attempt.ID, "outcome", attempt.Outcome)
 		}
@@ -204,7 +236,7 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 			if err != nil {
 				return fmt.Errorf("serialize journal checkpoint: %w", err)
 			}
-			if err := store.PutCheckpoint(ctx, s.app.db, "journal", serialized); err != nil {
+			if err := store.PutCheckpoint(ctx, s.app.db, s.checkpointKind, serialized); err != nil {
 				return fmt.Errorf("checkpoint journal cursor: %w", err)
 			}
 			s.state.Cursor = record.Cursor
@@ -234,12 +266,10 @@ func (s *stream) handle(ctx context.Context, record source.Record) error {
 			return fmt.Errorf("serialize journal checkpoint: %w", err)
 		}
 		if _, err := store.Append(ctx, s.app.db, store.AppendTx{
-			Event: ev, CheckpointKind: "journal", Checkpoint: serialized,
+			Event: ev, Authentication: authenticationAttemptPointer(authenticationAttemptForEvent(event)),
+			CheckpointKind: s.checkpointKind, Checkpoint: serialized,
 		}); err != nil {
 			return fmt.Errorf("append event: %w", err)
-		}
-		if _, err := store.AppendAuthenticationAttempt(ctx, s.app.db, authenticationAttemptForEvent(event)); err != nil {
-			return fmt.Errorf("append successful authentication analytics: %w", err)
 		}
 		s.state.Cursor = next.Cursor
 		s.state.Recent = next.Recent
@@ -280,7 +310,12 @@ func (a *App) HandleRecord(ctx context.Context, record source.Record) error {
 			ID: attempt.ID, TS: attempt.Timestamp, Server: attempt.Server,
 			SSHServer: string(attempt.SSHServer), Transport: attempt.Transport,
 			Outcome: attempt.Outcome, Username: attempt.Username,
-			SourceIP: attempt.SourceIP.String(), AuthMethod: attempt.AuthMethod,
+			SourceIP: func() string {
+				if attempt.SourceIP.IsValid() {
+					return attempt.SourceIP.String()
+				}
+				return ""
+			}(), AuthMethod: attempt.AuthMethod,
 			TailscaleLogin: attempt.TailscaleLogin, Reason: attempt.Reason,
 			Collector: attempt.Collector, Raw: attempt.Raw,
 		})
@@ -303,11 +338,12 @@ func (a *App) HandleRecord(ctx context.Context, record source.Record) error {
 	// Persist the event atomically with outbox entry and checkpoint
 	if a.persist != nil {
 		ev := store.FromEvent(event)
-		if _, err := store.Append(ctx, a.db, store.AppendTx{Event: ev}); err != nil {
+		if _, err := store.Append(ctx, a.db, store.AppendTx{
+			Event:          ev,
+			Authentication: authenticationAttemptPointer(authenticationAttemptForEvent(event)),
+			CheckpointKind: CheckpointAuditFile,
+		}); err != nil {
 			return fmt.Errorf("append event: %w", err)
-		}
-		if _, err := store.AppendAuthenticationAttempt(ctx, a.db, authenticationAttemptForEvent(event)); err != nil {
-			return fmt.Errorf("append successful authentication analytics: %w", err)
 		}
 	}
 	// For live mode, the DeliveryWorker handles remote delivery via the outbox.
@@ -330,23 +366,41 @@ func (a *App) ReplayWithNotify(ctx context.Context, reader io.Reader, notify fun
 }
 
 func (a *App) Follow(ctx context.Context, statePath string, stderr io.Writer) error {
-	return a.followWith(ctx, statePath, stderr, source.Follow)
+	return a.followWith(ctx, statePath, stderr, CheckpointJournal, true, source.Follow)
 }
 
 // FollowMode tails the journal for a specific SSH monitoring mode.
 func (a *App) FollowMode(ctx context.Context, mode source.Mode, sub source.TailscaleSubSource, statePath string, stderr io.Writer) error {
-	return a.followWith(ctx, statePath, stderr, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
+	checkpointKind := CheckpointOpenSSH
+	if mode == source.ModeTailscale {
+		checkpointKind = CheckpointTailscale
+	}
+	return a.followWith(ctx, statePath, stderr, checkpointKind, true, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
 		return source.FollowMode(ctx, mode, sub, since, cursor, stderr, handle)
 	})
 }
 
 func (a *App) FollowModeWithStartup(ctx context.Context, mode source.Mode, sub source.TailscaleSubSource, statePath string, stderr io.Writer, started func()) error {
-	return a.followWith(ctx, statePath, stderr, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
+	checkpointKind := CheckpointOpenSSH
+	if mode == source.ModeTailscale {
+		checkpointKind = CheckpointTailscale
+	}
+	return a.followWith(ctx, statePath, stderr, checkpointKind, true, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
 		return source.FollowModeWithStartup(ctx, mode, sub, since, cursor, stderr, started, handle)
 	})
 }
 
-func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer, follow func(context.Context, int64, string, io.Writer, func(source.Record) error) error) error {
+func (a *App) FollowModeWithStartupIndependent(ctx context.Context, mode source.Mode, sub source.TailscaleSubSource, statePath string, stderr io.Writer, started func()) error {
+	checkpointKind := CheckpointOpenSSH
+	if mode == source.ModeTailscale {
+		checkpointKind = CheckpointTailscale
+	}
+	return a.followWith(ctx, statePath, stderr, checkpointKind, false, func(ctx context.Context, since int64, cursor string, stderr io.Writer, handle func(source.Record) error) error {
+		return source.FollowModeWithStartup(ctx, mode, sub, since, cursor, stderr, started, handle)
+	})
+}
+
+func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer, checkpointKind string, allowLegacy bool, follow func(context.Context, int64, string, io.Writer, func(source.Record) error) error) error {
 	if statePath == "" {
 		return errors.New("live monitoring requires a state file")
 	}
@@ -357,7 +411,7 @@ func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer
 	defer lock.Close()
 	var state *checkpoint
 	if a.db != nil {
-		state, err = loadOrMigrateSQLiteJournal(ctx, a.db, statePath)
+		state, err = loadOrMigrateSQLiteJournalKey(ctx, a.db, statePath, checkpointKind, allowLegacy)
 		if err != nil {
 			return err
 		}
@@ -373,12 +427,16 @@ func (a *App) followWith(ctx context.Context, statePath string, stderr io.Writer
 		}
 	}
 	a.logger.Info("watching the journal for SSH logins", "state", statePath, "resuming", state.Cursor != "")
-	stream := stream{app: a, state: state, statePath: statePath, lastSave: time.Now()}
+	stream := stream{app: a, state: state, statePath: statePath, checkpointKind: checkpointKind, lastSave: time.Now()}
 	return follow(ctx, state.Since, state.Cursor, stderr, func(r source.Record) error { return stream.handle(ctx, r) })
 }
 
 func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath string) (*checkpoint, error) {
-	raw, ok, err := store.GetCheckpoint(ctx, db, "journal")
+	return loadOrMigrateSQLiteJournalKey(ctx, db, statePath, CheckpointJournal, true)
+}
+
+func loadOrMigrateSQLiteJournalKey(ctx context.Context, db *sql.DB, statePath string, checkpointKind string, allowLegacy bool) (*checkpoint, error) {
+	raw, ok, err := store.GetCheckpoint(ctx, db, checkpointKind)
 	if err != nil {
 		return nil, fmt.Errorf("load SQLite journal checkpoint: %w", err)
 	}
@@ -409,7 +467,7 @@ func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath strin
 			}
 			ev := store.FromEvent(legacy.Pending.Event)
 			if _, appendErr := store.Append(ctx, db, store.AppendTx{
-				Event: ev, CheckpointKind: "journal", Checkpoint: serialized,
+				Event: ev, CheckpointKind: checkpointKind, Checkpoint: serialized,
 			}); appendErr != nil {
 				return nil, fmt.Errorf("migrate legacy SQLite cursor and pending event: %w", appendErr)
 			}
@@ -419,12 +477,23 @@ func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath strin
 		if marshalErr != nil {
 			return nil, fmt.Errorf("serialize migrated legacy SQLite checkpoint: %w", marshalErr)
 		}
-		if putErr := store.PutCheckpoint(ctx, db, "journal", serialized); putErr != nil {
+		if putErr := store.PutCheckpoint(ctx, db, checkpointKind, serialized); putErr != nil {
 			return nil, fmt.Errorf("persist migrated legacy SQLite checkpoint: %w", putErr)
 		}
 		return legacy, nil
 	}
 
+	if !allowLegacy {
+		state := &checkpoint{Since: time.Now().Unix()}
+		serialized, err := marshalCheckpoint(state)
+		if err != nil {
+			return nil, err
+		}
+		if err := store.PutCheckpoint(ctx, db, checkpointKind, serialized); err != nil {
+			return nil, err
+		}
+		return state, nil
+	}
 	state, err := loadLegacyJournalMigration(statePath)
 	if err != nil {
 		return nil, err
@@ -441,7 +510,7 @@ func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath strin
 		}
 		ev := store.FromEvent(state.Pending.Event)
 		if _, err := store.Append(ctx, db, store.AppendTx{
-			Event: ev, CheckpointKind: "journal", Checkpoint: serialized,
+			Event: ev, CheckpointKind: checkpointKind, Checkpoint: serialized,
 		}); err != nil {
 			return nil, fmt.Errorf("migrate pending journal event: %w", err)
 		}
@@ -451,7 +520,7 @@ func loadOrMigrateSQLiteJournal(ctx context.Context, db *sql.DB, statePath strin
 	if err != nil {
 		return nil, fmt.Errorf("serialize journal checkpoint: %w", err)
 	}
-	if err := store.PutCheckpoint(ctx, db, "journal", serialized); err != nil {
+	if err := store.PutCheckpoint(ctx, db, checkpointKind, serialized); err != nil {
 		return nil, fmt.Errorf("persist initial journal checkpoint: %w", err)
 	}
 	return state, nil

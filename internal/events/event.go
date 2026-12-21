@@ -34,6 +34,7 @@ type Session struct {
 	SourceIP              netip.Addr `json:"source_ip"`
 	SSHUsername           string     `json:"ssh_username"`
 	TailscaleUserIdentity string     `json:"tailscale_user_identity"`
+	Transport             string     `json:"transport,omitempty"`
 }
 
 type Decision struct {

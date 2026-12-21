@@ -32,6 +32,7 @@ type Event struct {
 // advance the cursor past an event that was not persisted.
 type AppendTx struct {
 	Event          Event
+	Authentication *AuthenticationAttempt
 	CheckpointKind string
 	Checkpoint     string // opaque checkpoint blob; empty to leave unchanged
 }
@@ -79,6 +80,23 @@ func Append(ctx context.Context, db *sql.DB, a AppendTx) (bool, error) {
 			ON CONFLICT(event_id, destination_id) DO NOTHING`,
 			a.Event.ID, now, now); err != nil {
 			return false, err
+		}
+		if a.Authentication != nil {
+			if err := validateAuthenticationAttempt(*a.Authentication); err != nil {
+				return false, err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO authentication_attempts
+					(id, ts, server, ssh_server, transport, outcome, username, source_ip,
+					 auth_method, tailscale_login, device_hostname, device_id, reason, collector, raw)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				a.Authentication.ID, a.Authentication.TS.Unix(), a.Authentication.Server,
+				a.Authentication.SSHServer, a.Authentication.Transport, a.Authentication.Outcome,
+				a.Authentication.Username, a.Authentication.SourceIP, a.Authentication.AuthMethod,
+				a.Authentication.TailscaleLogin, a.Authentication.DeviceHostname,
+				a.Authentication.DeviceID, a.Authentication.Reason, a.Authentication.Collector, ""); err != nil {
+				return false, err
+			}
 		}
 	}
 	if a.Checkpoint != "" {

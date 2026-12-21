@@ -34,19 +34,30 @@ type Health struct {
 	CollectorRuntimeState string `json:"collector_runtime_state,omitempty"`
 	LastCollectorError    string `json:"last_collector_error,omitempty"`
 
-	JournalReadable    bool       `json:"journal_readable"`
-	JournalError       string     `json:"journal_error,omitempty"`
-	OpenSSHSource      bool       `json:"openssh_source"`
-	TailscaleInstalled bool       `json:"tailscale_installed"`
-	TailscaleSSH       bool       `json:"tailscale_ssh"`
-	TailscaleSSHDetail string     `json:"tailscale_ssh_detail,omitempty"`
-	AuditAvailable     bool       `json:"audit_available"`
-	AuditDetail        string     `json:"audit_detail,omitempty"`
-	IdentityResolver   bool       `json:"identity_resolver"`
-	LastEventAt        *time.Time `json:"last_event_at,omitempty"`
-	Events24h          int        `json:"events_24h"`
-	FormatDrift        bool       `json:"format_drift"`
-	Notes              []string   `json:"notes,omitempty"`
+	JournalReadable    bool                       `json:"journal_readable"`
+	JournalError       string                     `json:"journal_error,omitempty"`
+	OpenSSHSource      bool                       `json:"openssh_source"`
+	TailscaleInstalled bool                       `json:"tailscale_installed"`
+	TailscaleSSH       bool                       `json:"tailscale_ssh"`
+	TailscaleSSHDetail string                     `json:"tailscale_ssh_detail,omitempty"`
+	AuditAvailable     bool                       `json:"audit_available"`
+	AuditDetail        string                     `json:"audit_detail,omitempty"`
+	IdentityResolver   bool                       `json:"identity_resolver"`
+	LastEventAt        *time.Time                 `json:"last_event_at,omitempty"`
+	Events24h          int                        `json:"events_24h"`
+	FormatDrift        bool                       `json:"format_drift"`
+	Notes              []string                   `json:"notes,omitempty"`
+	Collectors         map[string]CollectorHealth `json:"collectors,omitempty"`
+}
+
+type CollectorHealth struct {
+	ID           string     `json:"id"`
+	Source       string     `json:"source"`
+	Startup      string     `json:"startup"`
+	Runtime      string     `json:"runtime"`
+	LastActivity *time.Time `json:"last_activity,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	Enabled      bool       `json:"enabled"`
 }
 
 // Detect probes the host and returns collector health plus the resolved

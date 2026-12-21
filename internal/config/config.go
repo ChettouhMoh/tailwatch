@@ -194,6 +194,9 @@ func (c *Config) Validate() error {
 	if c.Monitor.EventRetentionDays < 0 {
 		return errors.New("event_retention_days must be zero or positive")
 	}
+	if c.Monitor.TerminalRecordingEnabled {
+		return errors.New("terminal recording is not implemented")
+	}
 	switch c.Dashboard.Bind {
 	case "", "local":
 		c.Dashboard.Bind = "local"

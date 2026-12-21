@@ -5,7 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
+)
+
+const (
+	OutcomeSuccess = "SUCCESS"
+	OutcomeFailed  = "FAILED"
+	OutcomeDenied  = "DENIED"
 )
 
 type AuthenticationAttempt struct {
@@ -45,9 +52,15 @@ type AnalyticsBucket struct {
 	Categories map[string]int `json:"success_categories"`
 }
 
+type AuthenticationAttemptTx struct {
+	Attempt        AuthenticationAttempt
+	CheckpointKind string
+	Checkpoint     string
+}
+
 func AppendAuthenticationAttempt(ctx context.Context, db *sql.DB, attempt AuthenticationAttempt) (bool, error) {
-	if attempt.ID == "" || attempt.TS.IsZero() {
-		return false, errors.New("invalid authentication attempt")
+	if err := validateAuthenticationAttempt(attempt); err != nil {
+		return false, err
 	}
 	res, err := db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO authentication_attempts
@@ -63,6 +76,68 @@ func AppendAuthenticationAttempt(ctx context.Context, db *sql.DB, attempt Authen
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+func AppendAuthenticationAttemptTx(ctx context.Context, db *sql.DB, txAttempt AuthenticationAttemptTx) (bool, error) {
+	if err := validateAuthenticationAttempt(txAttempt.Attempt); err != nil {
+		return false, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO authentication_attempts
+			(id, ts, server, ssh_server, transport, outcome, username, source_ip,
+			 auth_method, tailscale_login, device_hostname, device_id, reason, collector, raw)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		txAttempt.Attempt.ID, txAttempt.Attempt.TS.Unix(), txAttempt.Attempt.Server,
+		txAttempt.Attempt.SSHServer, txAttempt.Attempt.Transport, txAttempt.Attempt.Outcome,
+		txAttempt.Attempt.Username, txAttempt.Attempt.SourceIP, txAttempt.Attempt.AuthMethod,
+		txAttempt.Attempt.TailscaleLogin, txAttempt.Attempt.DeviceHostname,
+		txAttempt.Attempt.DeviceID, txAttempt.Attempt.Reason, txAttempt.Attempt.Collector, "")
+	if err != nil {
+		return false, err
+	}
+	inserted, _ := res.RowsAffected()
+	if txAttempt.Checkpoint != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO checkpoints (kind, data) VALUES (?, ?)
+			ON CONFLICT(kind) DO UPDATE SET data=excluded.data`,
+			txAttempt.CheckpointKind, txAttempt.Checkpoint); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return inserted > 0, nil
+}
+
+func validateAuthenticationAttempt(attempt AuthenticationAttempt) error {
+	if attempt.ID == "" || attempt.TS.IsZero() {
+		return errors.New("invalid authentication attempt")
+	}
+	if attempt.Outcome != OutcomeSuccess && attempt.Outcome != OutcomeFailed && attempt.Outcome != OutcomeDenied {
+		return errors.New("invalid authentication outcome")
+	}
+	if len(attempt.ID) > 512 || len(attempt.Server) > 255 || len(attempt.Username) > 255 ||
+		len(attempt.AuthMethod) > 128 || len(attempt.TailscaleLogin) > 255 ||
+		len(attempt.DeviceHostname) > 255 || len(attempt.DeviceID) > 255 ||
+		len(attempt.Reason) > 512 || len(attempt.Collector) > 128 {
+		return errors.New("authentication attempt field exceeds supported size")
+	}
+	if attempt.Transport != "" && attempt.Transport != "direct" &&
+		attempt.Transport != "tailscale" && attempt.Transport != "unknown" {
+		return errors.New("invalid authentication transport")
+	}
+	if attempt.SourceIP != "" {
+		if ip, err := netip.ParseAddr(attempt.SourceIP); err != nil || ip.Zone() != "" {
+			return errors.New("invalid authentication source IP")
+		}
+	}
+	return nil
 }
 
 func ParseAnalyticsRange(value string, now time.Time) (since time.Time, bucketSeconds int64, err error) {
@@ -118,32 +193,40 @@ func QueryAuthenticationAnalytics(ctx context.Context, db *sql.DB, rangeValue st
 		switch {
 		case sshServer == "openssh" && transport == "tailscale":
 			category = "OPENSSH_TAILSCALE"
-		case sshServer == "openssh":
+		case sshServer == "openssh" && transport == "direct":
 			category = "OPENSSH_DIRECT"
 		case sshServer == "tailscale":
 			category = "TAILSCALE_SSH"
 		}
 		out.Categories[category] += count
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return AnalyticsRange{}, err
+	}
 	if err := rows.Close(); err != nil {
 		return AnalyticsRange{}, err
 	}
 	timeRows, err := db.QueryContext(ctx, `
-		SELECT ts, ssh_server, transport, outcome FROM authentication_attempts
+		SELECT (ts / ?) * ?, outcome, ssh_server, transport, COUNT(*)
+		FROM authentication_attempts
 		WHERE ts >= ? AND ts <= ?
-		ORDER BY ts`, since.Unix(), now.Unix())
+		GROUP BY (ts / ?) * ?, outcome, ssh_server, transport
+		ORDER BY (ts / ?) * ?`, bucketSeconds, bucketSeconds,
+		since.Unix(), now.Unix(), bucketSeconds, bucketSeconds,
+		bucketSeconds, bucketSeconds)
 	if err != nil {
 		return AnalyticsRange{}, err
 	}
 	defer timeRows.Close()
 	bucketMap := map[int64]*AnalyticsBucket{}
 	for timeRows.Next() {
-		var ts int64
+		var start int64
 		var sshServer, transport, outcome string
-		if err := timeRows.Scan(&ts, &sshServer, &transport, &outcome); err != nil {
+		var count int
+		if err := timeRows.Scan(&start, &outcome, &sshServer, &transport, &count); err != nil {
 			return AnalyticsRange{}, err
 		}
-		start := ts - (ts % bucketSeconds)
 		bucket := bucketMap[start]
 		if bucket == nil {
 			bucket = &AnalyticsBucket{Start: time.Unix(start, 0).UTC(), Categories: map[string]int{}}
@@ -151,22 +234,25 @@ func QueryAuthenticationAnalytics(ctx context.Context, db *sql.DB, rangeValue st
 		}
 		switch outcome {
 		case "SUCCESS":
-			bucket.Successful++
+			bucket.Successful += count
 			category := "UNKNOWN"
 			switch {
 			case sshServer == "openssh" && transport == "tailscale":
 				category = "OPENSSH_TAILSCALE"
-			case sshServer == "openssh":
+			case sshServer == "openssh" && transport == "direct":
 				category = "OPENSSH_DIRECT"
 			case sshServer == "tailscale":
 				category = "TAILSCALE_SSH"
 			}
-			bucket.Categories[category]++
+			bucket.Categories[category] += count
 		case "FAILED":
-			bucket.Failed++
+			bucket.Failed += count
 		case "DENIED":
-			bucket.Denied++
+			bucket.Denied += count
 		}
+	}
+	if err := timeRows.Err(); err != nil {
+		return AnalyticsRange{}, err
 	}
 	for start := since.Unix() - (since.Unix() % bucketSeconds); start <= now.Unix(); start += bucketSeconds {
 		if bucket := bucketMap[start]; bucket != nil {
@@ -186,4 +272,52 @@ func PruneAuthenticationAttempts(ctx context.Context, db *sql.DB, before time.Ti
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+type AuthenticationAttemptFilter struct {
+	Since   time.Time
+	Until   time.Time
+	Outcome string
+	Limit   int
+}
+
+func QueryAuthenticationAttempts(ctx context.Context, db *sql.DB, filter AuthenticationAttemptFilter) ([]AuthenticationAttempt, error) {
+	if filter.Limit <= 0 || filter.Limit > 200 {
+		filter.Limit = 50
+	}
+	query := `SELECT id, ts, server, ssh_server, transport, outcome, username, source_ip,
+		auth_method, tailscale_login, device_hostname, device_id, reason, collector
+		FROM authentication_attempts WHERE ts >= ? AND ts <= ?`
+	args := []any{filter.Since.Unix(), filter.Until.Unix()}
+	if filter.Outcome != "" {
+		if filter.Outcome != OutcomeSuccess && filter.Outcome != OutcomeFailed && filter.Outcome != OutcomeDenied {
+			return nil, fmt.Errorf("invalid outcome")
+		}
+		query += ` AND outcome = ?`
+		args = append(args, filter.Outcome)
+	}
+	query += ` ORDER BY ts DESC, id DESC LIMIT ?`
+	args = append(args, filter.Limit)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuthenticationAttempt
+	for rows.Next() {
+		var attempt AuthenticationAttempt
+		var ts int64
+		if err := rows.Scan(&attempt.ID, &ts, &attempt.Server, &attempt.SSHServer,
+			&attempt.Transport, &attempt.Outcome, &attempt.Username, &attempt.SourceIP,
+			&attempt.AuthMethod, &attempt.TailscaleLogin, &attempt.DeviceHostname,
+			&attempt.DeviceID, &attempt.Reason, &attempt.Collector); err != nil {
+			return nil, err
+		}
+		attempt.TS = time.Unix(ts, 0).UTC()
+		out = append(out, attempt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
